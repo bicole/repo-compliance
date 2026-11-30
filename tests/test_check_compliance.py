@@ -1,0 +1,108 @@
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+from scripts.check_compliance import (
+    GitHubClient,
+    evaluate_repo,
+    evaluate_workflow_standards,
+    load_effective_config,
+)
+
+
+class FakeClient(GitHubClient):
+    def __init__(self, responses: dict[tuple[str, str], tuple[int, Any]]) -> None:
+        super().__init__(token="test")
+        self.responses = responses
+
+    def request(self, method: str, path: str) -> tuple[int, Any]:
+        return self.responses.get((method, path), (404, {"message": "not found"}))
+
+
+def test_baseline_private_defers_ruleset(tmp_path: Path) -> None:
+    cfg, has_central = load_effective_config(None, "demo")
+    assert not has_central
+    client = FakeClient({("GET", "/repos/bicole/demo"): (200, {"private": True})})
+    rep = evaluate_repo(client, "bicole", cfg, has_central_config=has_central)
+    assert not rep.has_failures
+    assert any(f.category == "ruleset" and f.status == "PENDING_PUBLIC" for f in rep.findings)
+
+
+def test_baseline_public_hard_blocks_without_ruleset() -> None:
+    cfg, has_central = load_effective_config(None, "demo")
+    client = FakeClient(
+        {
+            ("GET", "/repos/bicole/demo"): (200, {"private": False}),
+            ("GET", "/repos/bicole/demo/rulesets"): (200, []),
+        }
+    )
+    rep = evaluate_repo(client, "bicole", cfg, has_central_config=has_central)
+    assert rep.has_failures
+    assert any(f.category == "ruleset" and f.status == "DRIFT" for f in rep.findings)
+
+
+def test_central_config_overrides_required_checks(tmp_path: Path) -> None:
+    (tmp_path / "repos").mkdir()
+    (tmp_path / "defaults.yml").write_text(
+        yaml.safe_dump(
+            {
+                "repo_settings": {"allow_auto_merge": True},
+                "ruleset": {
+                    "name": "Require all CI checks on main",
+                    "enforcement": "active",
+                    "base_required_checks": ["compliance / Repo Compliance"],
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    (tmp_path / "repos" / "demo.yml").write_text(
+        yaml.safe_dump({"required_checks": ["Test"]}),
+        encoding="utf-8",
+    )
+    cfg, has_central = load_effective_config(tmp_path, "demo")
+    assert has_central
+    assert cfg["ruleset"]["effective_required_checks"] == ["compliance / Repo Compliance", "Test"]
+
+    client = FakeClient(
+        {
+            ("GET", "/repos/bicole/demo"): (200, {"private": False}),
+            ("GET", "/repos/bicole/demo/rulesets"): (200, [{"id": 1, "name": "Require all CI checks on main"}]),
+            ("GET", "/repos/bicole/demo/rulesets/1"): (
+                200,
+                {
+                    "enforcement": "active",
+                    "rules": [
+                        {
+                            "type": "required_status_checks",
+                            "parameters": {
+                                "required_status_checks": [
+                                    {"context": "compliance / Repo Compliance"},
+                                    {"context": "Test"},
+                                ]
+                            },
+                        }
+                    ],
+                },
+            ),
+        }
+    )
+    rep = evaluate_repo(client, "bicole", cfg, has_central_config=has_central)
+    assert not rep.has_failures
+
+
+def test_workflow_standards_check(tmp_path: Path) -> None:
+    wf = tmp_path / ".github" / "workflows"
+    wf.mkdir(parents=True)
+    (wf / "on-public.yml").write_text("on:\n  public:\njobs: {}\n", encoding="utf-8")
+    (wf / "compliance.yml").write_text("on: [pull_request]\njobs: {}\n", encoding="utf-8")
+    (wf / "release.yml").write_text(
+        "on: [push]\njobs:\n  compliance-gate:\n    uses: bicole/repo-compliance/.github/workflows/compliance-check.yml@main\n",
+        encoding="utf-8",
+    )
+    cfg, _ = load_effective_config(None, "demo")
+    findings = evaluate_workflow_standards(tmp_path, cfg)
+    assert all(f.status == "OK" for f in findings)

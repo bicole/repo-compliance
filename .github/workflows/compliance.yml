@@ -1,0 +1,16 @@
+name: Repo Compliance
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+concurrency:
+  group: compliance-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  compliance:
+    uses: bicole/repo-compliance/.github/workflows/compliance-check.yml@main
+    secrets: inherit

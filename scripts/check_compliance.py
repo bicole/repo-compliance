@@ -1,0 +1,290 @@
+from __future__ import annotations
+
+import argparse
+import copy
+import json
+import os
+import sys
+import urllib.error
+import urllib.request
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+BASELINE_CONFIG: dict[str, Any] = {
+    "repo_settings": {},
+    "ruleset": {
+        "name": "Require all CI checks on main",
+        "target": "branch",
+        "enforcement": "active",
+        "base_required_checks": ["compliance / Repo Compliance"],
+        "effective_required_checks": ["compliance / Repo Compliance"],
+    },
+    "workflow_standards": {
+        "require_on_public_workflow": True,
+        "require_compliance_workflow": True,
+        "require_release_compliance_gate": True,
+    },
+}
+
+
+def deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
+    result = copy.deepcopy(base)
+    for key, value in (override or {}).items():
+        if isinstance(value, dict) and isinstance(result.get(key), dict):
+            result[key] = deep_merge(result[key], value)
+        else:
+            result[key] = copy.deepcopy(value)
+    return result
+
+
+def load_effective_config(config_dir: Path | None, repo_name: str) -> tuple[dict[str, Any], bool]:
+    """Load config from config_dir if present, else fall back to generic baseline."""
+    if config_dir is None or not (config_dir / "defaults.yml").exists():
+        cfg = copy.deepcopy(BASELINE_CONFIG)
+        cfg["name"] = repo_name
+        return cfg, False
+
+    defaults = yaml.safe_load((config_dir / "defaults.yml").read_text(encoding="utf-8")) or {}
+    repo_file = config_dir / "repos" / f"{repo_name}.yml"
+    repo_override = yaml.safe_load(repo_file.read_text(encoding="utf-8")) if repo_file.exists() else {}
+    merged = deep_merge(defaults, repo_override or {})
+    merged["name"] = repo_name
+
+    base_checks = list(merged.get("ruleset", {}).get("base_required_checks", []))
+    extra_checks = list(merged.get("required_checks", []))
+    combined: list[str] = []
+    for chk in base_checks + extra_checks:
+        if chk and chk not in combined:
+            combined.append(chk)
+    merged.setdefault("ruleset", {})["effective_required_checks"] = combined
+    return merged, True
+
+
+class GitHubClient:
+    def __init__(self, token: str | None = None, api_base: str = "https://api.github.com") -> None:
+        self.token = token or os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN") or ""
+        self.api_base = api_base.rstrip("/")
+
+    def request(self, method: str, path: str) -> tuple[int, Any]:
+        url = f"{self.api_base}/{path.lstrip('/')}"
+        headers = {
+            "Accept": "application/vnd.github+json",
+            "X-GitHub-Api-Version": "2022-11-28",
+            "User-Agent": "bicole-repo-compliance",
+        }
+        if self.token:
+            headers["Authorization"] = f"Bearer {self.token}"
+        req = urllib.request.Request(url, headers=headers, method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                raw = resp.read().decode("utf-8")
+                return resp.status, (json.loads(raw) if raw else None)
+        except urllib.error.HTTPError as exc:
+            raw = exc.read().decode("utf-8", errors="replace")
+            try:
+                parsed = json.loads(raw) if raw else {}
+            except json.JSONDecodeError:
+                parsed = {"message": raw}
+            return exc.code, parsed
+
+
+@dataclass
+class CheckFinding:
+    category: str
+    status: str  # OK, DRIFT, PENDING_PUBLIC, FAIL
+    detail: str
+
+
+@dataclass
+class ComplianceReport:
+    repo: str
+    private: bool
+    config_source: str
+    findings: list[CheckFinding] = field(default_factory=list)
+
+    @property
+    def has_failures(self) -> bool:
+        return any(f.status in {"DRIFT", "FAIL"} for f in self.findings)
+
+
+def extract_ruleset_checks(ruleset_detail: dict[str, Any]) -> set[str]:
+    for rule in ruleset_detail.get("rules", []):
+        if rule.get("type") == "required_status_checks":
+            params = rule.get("parameters", {})
+            return {
+                item.get("context", "")
+                for item in params.get("required_status_checks", [])
+                if item.get("context")
+            }
+    return set()
+
+
+def evaluate_workflow_standards(repo_root: Path, cfg: dict[str, Any]) -> list[CheckFinding]:
+    findings: list[CheckFinding] = []
+    standards = cfg.get("workflow_standards", {})
+    wf_dir = repo_root / ".github" / "workflows"
+    if not wf_dir.is_dir():
+        return [CheckFinding("workflows", "FAIL", "Missing .github/workflows directory")]
+
+    if standards.get("require_on_public_workflow", True):
+        on_pub = wf_dir / "on-public.yml"
+        if not on_pub.exists():
+            findings.append(CheckFinding("workflow:on-public", "FAIL", "Missing .github/workflows/on-public.yml"))
+        else:
+            data = yaml.safe_load(on_pub.read_text(encoding="utf-8")) or {}
+            on_block = data.get("on") or data.get(True)
+            has_public = on_block == "public" or (
+                isinstance(on_block, (list, dict)) and "public" in on_block
+            )
+            if has_public:
+                findings.append(CheckFinding("workflow:on-public", "OK", "on: public trigger present"))
+            else:
+                findings.append(CheckFinding("workflow:on-public", "FAIL", "on-public.yml lacks 'public' trigger"))
+
+    if standards.get("require_compliance_workflow", True):
+        comp_wf = wf_dir / "compliance.yml"
+        if comp_wf.exists():
+            findings.append(CheckFinding("workflow:compliance", "OK", "compliance.yml present"))
+        else:
+            findings.append(CheckFinding("workflow:compliance", "FAIL", "Missing .github/workflows/compliance.yml"))
+
+    release_wf = wf_dir / "release.yml"
+    if release_wf.exists() and standards.get("require_release_compliance_gate", True):
+        rel_text = release_wf.read_text(encoding="utf-8")
+        rel_data = yaml.safe_load(rel_text) or {}
+        jobs = rel_data.get("jobs", {})
+        if "compliance-gate" in jobs or "compliance-check.yml" in rel_text:
+            findings.append(CheckFinding("workflow:release-gate", "OK", "release.yml enforces compliance-gate"))
+        else:
+            findings.append(CheckFinding("workflow:release-gate", "FAIL", "release.yml does not enforce compliance-gate"))
+    return findings
+
+
+def evaluate_repo(
+    client: GitHubClient,
+    owner: str,
+    cfg: dict[str, Any],
+    *,
+    has_central_config: bool,
+    repo_root: Path | None = None,
+) -> ComplianceReport:
+    repo = cfg["name"]
+    source_label = "central-config" if has_central_config else "baseline"
+    status, repo_data = client.request("GET", f"/repos/{owner}/{repo}")
+    if status != 200 or not isinstance(repo_data, dict):
+        rep = ComplianceReport(repo=repo, private=True, config_source=source_label)
+        rep.findings.append(CheckFinding("github-api", "FAIL", f"GET /repos/{owner}/{repo} failed ({status})"))
+        return rep
+
+    is_private = bool(repo_data.get("private", True))
+    rep = ComplianceReport(repo=repo, private=is_private, config_source=source_label)
+
+    desired_settings = cfg.get("repo_settings", {})
+    if desired_settings:
+        drifted = {
+            k: (repo_data.get(k), v)
+            for k, v in desired_settings.items()
+            if repo_data.get(k) is not None and repo_data.get(k) != v
+        }
+        unreadable = sorted(k for k in desired_settings if repo_data.get(k) is None)
+        if drifted:
+            details = "; ".join(f"{k}={cur!r}->{exp!r}" for k, (cur, exp) in sorted(drifted.items()))
+            rep.findings.append(CheckFinding("repo_settings", "DRIFT", f"Drifted settings: {details}"))
+        elif unreadable:
+            rep.findings.append(
+                CheckFinding(
+                    "repo_settings",
+                    "OK",
+                    f"Readable settings match config (admin-only fields omitted by token: {', '.join(unreadable)})",
+                )
+            )
+        else:
+            rep.findings.append(CheckFinding("repo_settings", "OK", "All repo settings match config"))
+
+    expected_checks = set(cfg["ruleset"]["effective_required_checks"])
+    rs_name = cfg["ruleset"]["name"]
+    if is_private:
+        rep.findings.append(
+            CheckFinding(
+                "ruleset",
+                "PENDING_PUBLIC",
+                f"Private repo on GitHub Free; ruleset deferred until public. Expected checks: {sorted(expected_checks)}",
+            )
+        )
+    else:
+        rs_status, rs_list = client.request("GET", f"/repos/{owner}/{repo}/rulesets")
+        if rs_status != 200 or not isinstance(rs_list, list):
+            rep.findings.append(CheckFinding("ruleset", "FAIL", f"GET rulesets failed ({rs_status})"))
+        else:
+            match = next((r for r in rs_list if r.get("name") == rs_name), None)
+            if match is None:
+                rep.findings.append(
+                    CheckFinding(
+                        "ruleset",
+                        "DRIFT",
+                        f"Missing active ruleset '{rs_name}' (expected checks: {sorted(expected_checks)})",
+                    )
+                )
+            else:
+                d_status, rs_detail = client.request("GET", f"/repos/{owner}/{repo}/rulesets/{match['id']}")
+                if d_status != 200 or not isinstance(rs_detail, dict):
+                    rep.findings.append(CheckFinding("ruleset", "FAIL", f"GET ruleset detail failed ({d_status})"))
+                else:
+                    actual_checks = extract_ruleset_checks(rs_detail)
+                    active_ok = rs_detail.get("enforcement") == cfg["ruleset"]["enforcement"]
+                    missing = sorted(expected_checks - actual_checks)
+                    if not active_ok or missing:
+                        rep.findings.append(
+                            CheckFinding(
+                                "ruleset",
+                                "DRIFT",
+                                f"enforcement={rs_detail.get('enforcement')}, missing_checks={missing}",
+                            )
+                        )
+                    else:
+                        rep.findings.append(
+                            CheckFinding("ruleset", "OK", f"Active ruleset enforces checks: {sorted(actual_checks)}")
+                        )
+
+    if repo_root is not None:
+        rep.findings.extend(evaluate_workflow_standards(repo_root, cfg))
+    return rep
+
+
+def render_markdown_summary(rep: ComplianceReport) -> str:
+    vis = "private" if rep.private else "public"
+    lines = [
+        f"## Repo Compliance Report (`{rep.repo}` | {vis} | mode: `{rep.config_source}`)",
+        "",
+        "| Category | Status | Details |",
+        "| :--- | :--- | :--- |",
+    ]
+    for f in rep.findings:
+        lines.append(f"| `{f.category}` | **{f.status}** | {f.detail} |")
+    return "\n".join(lines) + "\n"
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Evaluate GitHub repository compliance.")
+    parser.add_argument("--owner", required=True)
+    parser.add_argument("--repo", required=True)
+    parser.add_argument("--config-dir", type=Path, default=None)
+    parser.add_argument("--repo-root", type=Path, default=None)
+    parser.add_argument("--summary-file", type=Path, default=None)
+    args = parser.parse_args(argv)
+
+    cfg, has_central = load_effective_config(args.config_dir, args.repo)
+    rep = evaluate_repo(GitHubClient(), args.owner, cfg, has_central_config=has_central, repo_root=args.repo_root)
+    md = render_markdown_summary(rep)
+    if args.summary_file:
+        with args.summary_file.open("a", encoding="utf-8") as fh:
+            fh.write(md)
+    print(md)
+    return 1 if rep.has_failures else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

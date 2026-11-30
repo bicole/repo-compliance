@@ -1,0 +1,25 @@
+name: Reusable On-Public Sync Dispatch
+
+on:
+  workflow_call:
+
+jobs:
+  trigger-sync:
+    name: Dispatch Central Config Sync
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Dispatch sync workflow (if configured)
+        env:
+          GH_TOKEN: ${{ secrets.GH_CONFIG_TOKEN || github.token }}
+          CONFIG_REPO: ${{ secrets.GH_CONFIG_REPO || vars.COMPLIANCE_CONFIG_REPO }}
+        run: |
+          if [[ -z "$CONFIG_REPO" ]]; then
+            echo "::notice::No central config repo configured; skipping remote sync dispatch. Release compliance-gate will still enforce rulesets."
+            exit 0
+          fi
+          gh workflow run sync.yml \
+            --repo "$CONFIG_REPO" \
+            -f "repo=${{ github.event.repository.name }}" || \
+          echo "::warning::Could not dispatch sync on $CONFIG_REPO (ensure GH_CONFIG_TOKEN has Actions write). Release compliance-gate will still hard-block until synced."

@@ -1,0 +1,9 @@
+name: Sync on Public Transition
+
+on:
+  public:
+
+jobs:
+  sync:
+    uses: bicole/repo-compliance/.github/workflows/on-public-sync.yml@main
+    secrets: inherit
