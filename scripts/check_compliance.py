@@ -27,6 +27,8 @@ BASELINE_CONFIG: dict[str, Any] = {
         "require_compliance_workflow": True,
         "require_release_compliance_gate": True,
         "require_release_please_config_standards": True,
+        "require_release_please_rebase": True,
+        "require_auto_merge_release": True,
     },
 }
 
@@ -161,6 +163,40 @@ def evaluate_workflow_standards(repo_root: Path, cfg: dict[str, Any]) -> list[Ch
             findings.append(CheckFinding("workflow:release-gate", "OK", "release.yml enforces compliance-gate"))
         else:
             findings.append(CheckFinding("workflow:release-gate", "FAIL", "release.yml does not enforce compliance-gate"))
+
+    if release_wf.exists():
+        rel_text = release_wf.read_text(encoding="utf-8")
+        if "release-please" in rel_text:
+            if standards.get("require_release_please_rebase", True):
+                has_rebase = "release-please--branches--main" in rel_text and (
+                    "git rebase" in rel_text or "merge-base --is-ancestor" in rel_text
+                )
+                if has_rebase:
+                    findings.append(
+                        CheckFinding("workflow:release-please-rebase", "OK", "release.yml rebases open release-please PR onto main")
+                    )
+                else:
+                    findings.append(
+                        CheckFinding(
+                            "workflow:release-please-rebase",
+                            "FAIL",
+                            "release.yml uses release-please without rebasing release-please--branches--main onto main",
+                        )
+                    )
+            if standards.get("require_auto_merge_release", True):
+                auto_merge_wf = wf_dir / "auto-merge-release.yml"
+                if auto_merge_wf.exists():
+                    findings.append(
+                        CheckFinding("workflow:auto-merge-release", "OK", "auto-merge-release.yml present")
+                    )
+                else:
+                    findings.append(
+                        CheckFinding(
+                            "workflow:auto-merge-release",
+                            "FAIL",
+                            "Missing .github/workflows/auto-merge-release.yml for release-please repo",
+                        )
+                    )
 
     rp_cfg = repo_root / "release-please-config.json"
     if rp_cfg.exists() and standards.get("require_release_please_config_standards", True):

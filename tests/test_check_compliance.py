@@ -127,3 +127,27 @@ def test_workflow_standards_check(tmp_path: Path) -> None:
     )
     good_rp = evaluate_workflow_standards(tmp_path, cfg)
     assert any(f.category == "workflow:release-please-config" and f.status == "OK" for f in good_rp)
+
+
+def test_release_please_rebase_and_auto_merge_checks(tmp_path: Path) -> None:
+    wf = tmp_path / ".github" / "workflows"
+    wf.mkdir(parents=True)
+    (wf / "on-public.yml").write_text("on:\n  public:\njobs: {}\n", encoding="utf-8")
+    (wf / "compliance.yml").write_text("on: [pull_request]\njobs: {}\n", encoding="utf-8")
+    (wf / "release.yml").write_text(
+        "on: [push]\njobs:\n  compliance-gate:\n    uses: bicole/repo-compliance/.github/workflows/compliance-check.yml@main\n  release-please:\n    steps:\n      - uses: googleapis/release-please-action@v4\n",
+        encoding="utf-8",
+    )
+    cfg, _ = load_effective_config(None, "demo")
+    bad = evaluate_workflow_standards(tmp_path, cfg)
+    assert any(f.category == "workflow:release-please-rebase" and f.status == "FAIL" for f in bad)
+    assert any(f.category == "workflow:auto-merge-release" and f.status == "FAIL" for f in bad)
+
+    (wf / "release.yml").write_text(
+        "on: [push]\njobs:\n  compliance-gate:\n    uses: bicole/repo-compliance/.github/workflows/compliance-check.yml@main\n  release-please:\n    steps:\n      - uses: googleapis/release-please-action@v4\n      - run: git merge-base --is-ancestor origin/main origin/release-please--branches--main && git rebase origin/main\n",
+        encoding="utf-8",
+    )
+    (wf / "auto-merge-release.yml").write_text("name: Auto-Merge Release PR\n", encoding="utf-8")
+    good = evaluate_workflow_standards(tmp_path, cfg)
+    assert any(f.category == "workflow:release-please-rebase" and f.status == "OK" for f in good)
+    assert any(f.category == "workflow:auto-merge-release" and f.status == "OK" for f in good)
