@@ -26,6 +26,7 @@ BASELINE_CONFIG: dict[str, Any] = {
         "require_on_public_workflow": True,
         "require_compliance_workflow": True,
         "require_release_compliance_gate": True,
+        "require_release_please_config_standards": True,
     },
 }
 
@@ -160,6 +161,45 @@ def evaluate_workflow_standards(repo_root: Path, cfg: dict[str, Any]) -> list[Ch
             findings.append(CheckFinding("workflow:release-gate", "OK", "release.yml enforces compliance-gate"))
         else:
             findings.append(CheckFinding("workflow:release-gate", "FAIL", "release.yml does not enforce compliance-gate"))
+
+    rp_cfg = repo_root / "release-please-config.json"
+    if rp_cfg.exists() and standards.get("require_release_please_config_standards", True):
+        try:
+            rp_data = json.loads(rp_cfg.read_text(encoding="utf-8"))
+        except json.JSONDecodeError as exc:
+            findings.append(CheckFinding("workflow:release-please-config", "FAIL", f"Invalid release-please-config.json: {exc}"))
+            return findings
+
+        sections = rp_data.get("changelog-sections")
+        visible_types = {
+            entry.get("type")
+            for entry in (sections if isinstance(sections, list) else [])
+            if isinstance(entry, dict) and not entry.get("hidden", False)
+        }
+        chore_hidden = any(
+            isinstance(entry, dict) and entry.get("type") == "chore" and entry.get("hidden") is True
+            for entry in (sections if isinstance(sections, list) else [])
+        )
+        required_visible = {"feat", "fix", "perf", "revert", "refactor", "docs", "test", "build", "ci"}
+        missing_visible = sorted(required_visible - visible_types)
+        issues: list[str] = []
+        if rp_data.get("always-update") is not True:
+            issues.append("always-update != true")
+        if missing_visible:
+            issues.append(f"missing visible changelog-sections: {', '.join(missing_visible)}")
+        if not chore_hidden:
+            issues.append("chore must be hidden: true")
+
+        if issues:
+            findings.append(CheckFinding("workflow:release-please-config", "FAIL", "; ".join(issues)))
+        else:
+            findings.append(
+                CheckFinding(
+                    "workflow:release-please-config",
+                    "OK",
+                    "release-please-config.json enables always-update and expanded changelog-sections",
+                )
+            )
     return findings
 
 

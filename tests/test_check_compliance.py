@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import Any
 
@@ -106,3 +107,23 @@ def test_workflow_standards_check(tmp_path: Path) -> None:
     cfg, _ = load_effective_config(None, "demo")
     findings = evaluate_workflow_standards(tmp_path, cfg)
     assert all(f.status == "OK" for f in findings)
+
+    (tmp_path / "release-please-config.json").write_text('{"always-update": false}\n', encoding="utf-8")
+    bad_rp = evaluate_workflow_standards(tmp_path, cfg)
+    assert any(f.category == "workflow:release-please-config" and f.status == "FAIL" for f in bad_rp)
+
+    (tmp_path / "release-please-config.json").write_text(
+        json.dumps(
+            {
+                "always-update": True,
+                "changelog-sections": [
+                    {"type": t, "section": t.title()}
+                    for t in ("feat", "fix", "perf", "revert", "refactor", "docs", "test", "build", "ci")
+                ]
+                + [{"type": "chore", "section": "Chores", "hidden": True}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    good_rp = evaluate_workflow_standards(tmp_path, cfg)
+    assert any(f.category == "workflow:release-please-config" and f.status == "OK" for f in good_rp)
