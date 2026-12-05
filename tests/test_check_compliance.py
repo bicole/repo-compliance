@@ -129,6 +129,25 @@ def test_workflow_standards_check(tmp_path: Path) -> None:
     assert any(f.category == "workflow:release-please-config" and f.status == "OK" for f in good_rp)
 
 
+def test_weekly_base_rebuild_standard(tmp_path: Path) -> None:
+    wf = tmp_path / ".github" / "workflows"
+    wf.mkdir(parents=True)
+    (wf / "on-public.yml").write_text("on:\n  public:\njobs: {}\n", encoding="utf-8")
+    (wf / "compliance.yml").write_text("on: [pull_request]\njobs: {}\n", encoding="utf-8")
+    cfg, _ = load_effective_config(None, "demo")
+    cfg["workflow_standards"]["require_weekly_base_rebuild"] = True
+
+    missing = evaluate_workflow_standards(tmp_path, cfg)
+    assert any(f.category == "workflow:weekly-base-rebuild" and f.status == "FAIL" for f in missing)
+
+    (wf / "weekly-base-rebuild.yml").write_text(
+        "on:\n  schedule:\n    - cron: '0 4 * * 0'\njobs:\n  patch:\n    uses: bicole/repo-compliance/.github/workflows/weekly-base-rebuild.yml@main\n",
+        encoding="utf-8",
+    )
+    ok_findings = evaluate_workflow_standards(tmp_path, cfg)
+    assert any(f.category == "workflow:weekly-base-rebuild" and f.status == "OK" for f in ok_findings)
+
+
 def test_release_please_rebase_and_auto_merge_checks(tmp_path: Path) -> None:
     wf = tmp_path / ".github" / "workflows"
     wf.mkdir(parents=True)

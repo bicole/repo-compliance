@@ -1,0 +1,110 @@
+name: Reusable Weekly Base Image Security Rebuild
+
+on:
+  workflow_call:
+    inputs:
+      image_name:
+        description: Image name under ghcr.io/bicole/
+        required: true
+        type: string
+      base_image:
+        description: Upstream base image reference (e.g. python:3.12-alpine)
+        required: true
+        type: string
+      context_path:
+        description: Docker build context path
+        required: false
+        type: string
+        default: '.'
+      dockerfile_path:
+        description: Dockerfile path relative to context_path
+        required: false
+        type: string
+        default: 'Dockerfile'
+      force:
+        description: Force rebuild even if upstream base digest matches
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  check:
+    name: Check Upstream Base Image Digest
+    runs-on: ubuntu-latest
+    outputs:
+      rebuild: ${{ steps.cmp.outputs.rebuild }}
+    steps:
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - id: cmp
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${{ inputs.force }}" == "true" ]]; then
+            echo "rebuild=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          UPSTREAM="$(docker buildx imagetools inspect "${{ inputs.base_image }}" | awk '/Digest:/ {print $2; exit}')"
+          CUR="$(docker buildx imagetools inspect "ghcr.io/bicole/${{ inputs.image_name }}:latest" --raw 2>/dev/null \
+            | grep -oE 'org\.opencontainers\.image\.base\.digest[^a-zA-Z0-9]*sha256:[a-f0-9]+' \
+            | grep -oE 'sha256:[a-f0-9]+' | head -n 1 || true)"
+          echo "${{ inputs.image_name }}: current base=${CUR:-none}, upstream=${UPSTREAM}"
+          if [[ -n "$CUR" && "$CUR" == "$UPSTREAM" ]]; then
+            echo "rebuild=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "rebuild=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  rebuild:
+    needs: check
+    if: needs.check.outputs.rebuild == 'true'
+    runs-on: [self-hosted, linux, x64, homelab]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract Docker metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/bicole/${{ inputs.image_name }}
+          tags: |
+            type=raw,value=latest
+            type=sha,prefix=sha-
+
+      - name: Build and push image
+        uses: docker/build-push-action@v6
+        with:
+          context: ${{ inputs.context_path }}
+          file: ${{ inputs.context_path }}/${{ inputs.dockerfile_path }}
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
