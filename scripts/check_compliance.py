@@ -29,6 +29,7 @@ BASELINE_CONFIG: dict[str, Any] = {
         "require_release_please_config_standards": True,
         "require_release_please_rebase": True,
         "require_auto_merge_release": True,
+        "require_weekly_base_rebuild": False,
     },
 }
 
@@ -236,6 +237,42 @@ def evaluate_workflow_standards(repo_root: Path, cfg: dict[str, Any]) -> list[Ch
                     "release-please-config.json enables always-update and expanded changelog-sections",
                 )
             )
+
+    if standards.get("require_weekly_base_rebuild", False):
+        weekly_wf = wf_dir / "weekly-base-rebuild.yml"
+        if not weekly_wf.exists():
+            findings.append(
+                CheckFinding(
+                    "workflow:weekly-base-rebuild",
+                    "FAIL",
+                    "Missing .github/workflows/weekly-base-rebuild.yml for Docker image repo",
+                )
+            )
+        else:
+            w_text = weekly_wf.read_text(encoding="utf-8")
+            w_data = yaml.safe_load(w_text) or {}
+            on_block = w_data.get("on") or w_data.get(True)
+            has_schedule = isinstance(on_block, dict) and "schedule" in on_block
+            has_digest_check = (
+                "imagetools inspect" in w_text
+                or "bicole/repo-compliance/.github/workflows/weekly-base-rebuild.yml" in w_text
+            )
+            if has_schedule and has_digest_check:
+                findings.append(
+                    CheckFinding(
+                        "workflow:weekly-base-rebuild",
+                        "OK",
+                        "weekly-base-rebuild.yml schedules upstream base digest check",
+                    )
+                )
+            else:
+                findings.append(
+                    CheckFinding(
+                        "workflow:weekly-base-rebuild",
+                        "FAIL",
+                        "weekly-base-rebuild.yml must define a schedule trigger and upstream digest check",
+                    )
+                )
     return findings
 
 
