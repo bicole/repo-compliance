@@ -4,16 +4,30 @@ import argparse
 import copy
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
 import urllib.error
 import urllib.request
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
 import yaml
+
+VERSION = "0.2.0"
+
+HELP_AGENT = f"""check_compliance v{VERSION} — Repository compliance and engineering standards evaluator
+synopsis: check_compliance.py [-ha|--help-agent] [-V|--version] --owner OWNER --repo REPO [--config-dir DIR] [--repo-root DIR] [--summary-file FILE] [--json]
+commands:
+  --owner OWNER       GitHub repository owner (required)
+  --repo REPO         GitHub repository name (required)
+  --config-dir DIR    Central github-config directory with defaults.yml and repos/<repo>.yml
+  --repo-root DIR     Checked-out repository root for workflow and engineering standards checks
+  --summary-file FILE Append Markdown report to FILE
+  --json              Emit pure JSON report to stdout
+exit_codes: 0=ok | 1=drift_or_failure | 2=usage_error"""
 
 BASELINE_CONFIG: dict[str, Any] = {
     "repo_settings": {},
@@ -32,6 +46,16 @@ BASELINE_CONFIG: dict[str, Any] = {
         "require_release_please_rebase": True,
         "require_auto_merge_release": True,
         "require_weekly_base_rebuild": False,
+    },
+    "engineering_standards": {
+        "require_readme": True,
+        "require_agents_md": True,
+        "require_claude_md": True,
+        "require_openspec": True,
+        "require_tests": True,
+        "require_no_backslashes": True,
+        "require_gitignore": True,
+        "require_no_committed_env": True,
     },
 }
 
@@ -294,6 +318,152 @@ def evaluate_workflow_standards(repo_root: Path, cfg: dict[str, Any]) -> list[Ch
     return findings
 
 
+def find_hardcoded_backslashes(root: Path) -> list[str]:
+    """Scan code/config files for hardcoded Windows backslashes in file paths."""
+    violations: list[str] = []
+    drive_re = re.compile(r"""(?i)\b[a-z]:\\(?![ntr0abfv"'\\])[a-zA-Z0-9_.\-]""")
+    path_sep_re = re.compile(
+        r"""(?i)['"](?![^'"]*[\^\$\*\+\?\{\}\[\]\|])[^'"]*[a-zA-Z0-9_\-]+\\(?![ntr0abfvdsSwWbBuxU"'\\\.])[a-zA-Z0-9_.\-]{2,}[^'"]*['"]"""
+    )
+    regex_line_hint = re.compile(
+        r"""(?i)(\bre\.compile\b|\b-match\b|\b-notmatch\b|\b-replace\b|\bValidatePattern\b|\bsed\s+['"]|\bregex|\bpattern\s*=)"""
+    )
+    code_exts = {".py", ".go", ".ts", ".js", ".sh", ".ps1", ".yaml", ".yml", ".json"}
+    ignore_dirs = {
+        ".git", ".venv", "node_modules", "__pycache__", ".pytest_cache",
+        ".history", "dist", "build", "web", "data", "state", "work", "letsencrypt",
+    }
+
+    for p in root.rglob("*"):
+        if not p.is_file() or p.suffix.lower() not in code_exts:
+            continue
+        if any(part in ignore_dirs for part in p.parts):
+            continue
+        try:
+            for line_num, line in enumerate(p.read_text(encoding="utf-8", errors="ignore").splitlines(), 1):
+                stripped = line.strip()
+                if stripped.startswith("#") or stripped.startswith("//"):
+                    continue
+                if drive_re.search(line) or (path_sep_re.search(line) and not regex_line_hint.search(line)):
+                    rel = p.relative_to(root).as_posix()
+                    violations.append(f"{rel}:{line_num}")
+                    if len(violations) >= 10:
+                        return violations
+        except OSError:
+            continue
+    return violations
+
+
+def evaluate_engineering_standards(repo_root: Path, cfg: dict[str, Any]) -> list[CheckFinding]:
+    """Evaluate universal engineering standards (docs, OpenSpec, tests, paths, git hygiene)."""
+    findings: list[CheckFinding] = []
+    std = cfg.get("engineering_standards", {})
+
+    if std.get("require_readme", True):
+        has_readme = (repo_root / "README.md").exists() or (repo_root / "readme.md").exists()
+        findings.append(
+            CheckFinding(
+                "engineering:readme",
+                "OK" if has_readme else "FAIL",
+                "README.md present" if has_readme else "Missing README.md in repository root",
+            )
+        )
+
+    if std.get("require_agents_md", True):
+        has_agents = (
+            (repo_root / "AGENTS.md").exists()
+            or (repo_root / ".agents" / "rules" / "AGENTS.md").exists()
+            or (repo_root / ".agents" / "rules").is_dir()
+        )
+        findings.append(
+            CheckFinding(
+                "engineering:agents-md",
+                "OK" if has_agents else "FAIL",
+                "AGENTS.md / .agents/rules present" if has_agents else "Missing AGENTS.md or .agents/rules/",
+            )
+        )
+
+    if std.get("require_claude_md", True):
+        has_claude = (
+            (repo_root / "CLAUDE.md").exists()
+            or (repo_root / ".claude" / "CLAUDE.md").exists()
+            or (repo_root / ".claude").is_dir()
+        )
+        findings.append(
+            CheckFinding(
+                "engineering:claude-md",
+                "OK" if has_claude else "FAIL",
+                "CLAUDE.md / .claude present" if has_claude else "Missing CLAUDE.md or .claude/",
+            )
+        )
+
+    if std.get("require_openspec", True):
+        has_openspec = (repo_root / "openspec").is_dir() and (repo_root / "openspec" / "config.yaml").is_file()
+        findings.append(
+            CheckFinding(
+                "engineering:openspec",
+                "OK" if has_openspec else "FAIL",
+                "openspec/config.yaml present" if has_openspec else "Missing openspec/config.yaml",
+            )
+        )
+
+    if std.get("require_tests", True):
+        has_test_dir = any((repo_root / d).is_dir() for d in ("tests", "test", "spec"))
+        test_files = [
+            f
+            for pat in ("**/test_*.py", "**/*_test.go", "**/test_*.sh", "**/*.Tests.ps1")
+            for f in repo_root.glob(pat)
+            if ".venv" not in f.parts and "node_modules" not in f.parts
+        ]
+        has_tests = has_test_dir or bool(test_files)
+        findings.append(
+            CheckFinding(
+                "engineering:tests",
+                "OK" if has_tests else "FAIL",
+                "Automated test suite present" if has_tests else "No automated tests found (tests/, test_*.py, *_test.go, test_*.sh)",
+            )
+        )
+
+    if std.get("require_no_backslashes", True):
+        violations = find_hardcoded_backslashes(repo_root)
+        if violations:
+            findings.append(
+                CheckFinding(
+                    "engineering:path-abstraction",
+                    "FAIL",
+                    f"Hardcoded Windows backslash path(s) found: {', '.join(violations[:5])}",
+                )
+            )
+        else:
+            findings.append(
+                CheckFinding("engineering:path-abstraction", "OK", "Zero hardcoded Windows backslash paths")
+            )
+
+    if std.get("require_gitignore", True):
+        gi = repo_root / ".gitignore"
+        if not gi.is_file():
+            findings.append(CheckFinding("engineering:gitignore", "FAIL", "Missing .gitignore"))
+        else:
+            gi_text = gi.read_text(encoding="utf-8", errors="ignore")
+            if ".env" not in gi_text:
+                findings.append(CheckFinding("engineering:gitignore", "FAIL", ".gitignore missing '.env' entry"))
+            else:
+                findings.append(CheckFinding("engineering:gitignore", "OK", ".gitignore ignores .env"))
+
+    if std.get("require_no_committed_env", True):
+        envs = [
+            e.relative_to(repo_root).as_posix()
+            for e in repo_root.glob("**/.env")
+            if ".venv" not in e.parts and "node_modules" not in e.parts
+        ]
+        if envs:
+            findings.append(CheckFinding("engineering:secrets", "FAIL", f"Exposed .env file(s): {', '.join(envs)}"))
+        else:
+            findings.append(CheckFinding("engineering:secrets", "OK", "No exposed .env files"))
+
+    return findings
+
+
 def evaluate_repo(
     client: GitHubClient,
     owner: str,
@@ -382,6 +552,7 @@ def evaluate_repo(
 
     if repo_root is not None:
         rep.findings.extend(evaluate_workflow_standards(repo_root, cfg))
+        rep.findings.extend(evaluate_engineering_standards(repo_root, cfg))
     return rep
 
 
@@ -399,12 +570,23 @@ def render_markdown_summary(rep: ComplianceReport) -> str:
 
 
 def main(argv: list[str] | None = None) -> int:
+    raw_argv = sys.argv[1:] if argv is None else argv
+    if any(arg in raw_argv for arg in ("-ha", "--help-agent")):
+        print(HELP_AGENT)
+        return 0
+    if any(arg in raw_argv for arg in ("-V", "--version")):
+        print(f"check_compliance v{VERSION}")
+        return 0
+
     parser = argparse.ArgumentParser(description="Evaluate GitHub repository compliance.")
     parser.add_argument("--owner", required=True)
     parser.add_argument("--repo", required=True)
     parser.add_argument("--config-dir", type=Path, default=None)
     parser.add_argument("--repo-root", type=Path, default=None)
     parser.add_argument("--summary-file", type=Path, default=None)
+    parser.add_argument("--json", action="store_true", help="Output pure JSON report to stdout")
+    parser.add_argument("-ha", "--help-agent", action="store_true", help="Compact agent help")
+    parser.add_argument("-V", "--version", action="store_true", help="Print version")
     args = parser.parse_args(argv)
 
     cfg, has_central = load_effective_config(args.config_dir, args.repo)
@@ -413,7 +595,17 @@ def main(argv: list[str] | None = None) -> int:
     if args.summary_file:
         with args.summary_file.open("a", encoding="utf-8") as fh:
             fh.write(md)
-    print(md)
+    if args.json:
+        payload = {
+            "repo": rep.repo,
+            "private": rep.private,
+            "config_source": rep.config_source,
+            "has_failures": rep.has_failures,
+            "findings": [asdict(f) for f in rep.findings],
+        }
+        print(json.dumps(payload, indent=2))
+    else:
+        print(md)
     return 1 if rep.has_failures else 0
 
 

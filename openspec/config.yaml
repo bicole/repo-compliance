@@ -1,0 +1,5 @@
+schema: spec-driven
+context: |
+  Project: repo-compliance
+  Generic, repo-agnostic reusable GitHub Actions workflows and compliance evaluator
+  enforcing branch rulesets, workflow standards, and universal engineering standards.

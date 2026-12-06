@@ -199,3 +199,44 @@ def test_actionlint_workflow_check(tmp_path: Path, monkeypatch) -> None:
     )
     good = evaluate_workflow_standards(tmp_path, cfg)
     assert any(f.category == "workflow:actionlint" and f.status == "OK" for f in good)
+
+
+def test_engineering_standards_checks(tmp_path: Path) -> None:
+    from scripts.check_compliance import evaluate_engineering_standards
+
+    cfg, _ = load_effective_config(None, "demo")
+    bad = evaluate_engineering_standards(tmp_path, cfg)
+    assert any(f.category == "engineering:readme" and f.status == "FAIL" for f in bad)
+    assert any(f.category == "engineering:openspec" and f.status == "FAIL" for f in bad)
+
+    (tmp_path / "README.md").write_text("# Demo\n", encoding="utf-8")
+    (tmp_path / "AGENTS.md").write_text("# Agents\n", encoding="utf-8")
+    (tmp_path / "CLAUDE.md").write_text("@AGENTS.md\n", encoding="utf-8")
+    (tmp_path / "openspec").mkdir()
+    (tmp_path / "openspec" / "config.yaml").write_text("schema: spec-driven\n", encoding="utf-8")
+    (tmp_path / "tests").mkdir()
+    (tmp_path / ".gitignore").write_text(".env\n", encoding="utf-8")
+
+    good = evaluate_engineering_standards(tmp_path, cfg)
+    assert all(f.status == "OK" for f in good)
+
+
+def test_cli_help_agent_and_json(capsys, tmp_path: Path, monkeypatch) -> None:
+    from scripts import check_compliance
+
+    rc = check_compliance.main(["-ha"])
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert "check_compliance" in out
+    assert "--json" in out
+
+    monkeypatch.setattr(
+        check_compliance,
+        "GitHubClient",
+        lambda: FakeClient({("GET", "/repos/bicole/demo"): (200, {"private": True})}),
+    )
+    rc_json = check_compliance.main(["--owner", "bicole", "--repo", "demo", "--json"])
+    assert rc_json == 0
+    data = json.loads(capsys.readouterr().out)
+    assert data["repo"] == "demo"
+    assert data["has_failures"] is False
