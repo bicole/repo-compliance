@@ -56,7 +56,7 @@ jobs:
             echo "rebuild=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          UPSTREAM="$(docker buildx imagetools inspect "${{ inputs.base_image }}" | awk '/Digest:/ {print $2; exit}')"
+          UPSTREAM="$(docker buildx imagetools inspect "${{ inputs.base_image }}" | awk '/Digest:/ && !found {print $2; found=1}')"
           CUR="$(docker buildx imagetools inspect "ghcr.io/bicole/${{ inputs.image_name }}:latest" --raw 2>/dev/null \
             | grep -oE 'org\.opencontainers\.image\.base\.digest[^a-zA-Z0-9]*sha256:[a-f0-9]+' \
             | grep -oE 'sha256:[a-f0-9]+' | head -n 1 || true)"
