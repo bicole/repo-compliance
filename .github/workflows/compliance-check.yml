@@ -66,7 +66,7 @@ jobs:
 
       - name: Evaluate repository compliance
         env:
-          GH_TOKEN: ${{ secrets.GH_CONFIG_TOKEN || github.token }}
+          GH_TOKEN: ${{ github.token }}
           IS_PRIVATE: ${{ github.event.repository.private }}
           EVAL_ONLY: ${{ inputs.evaluate_only }}
         run: |
