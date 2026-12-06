@@ -4,6 +4,8 @@ import argparse
 import copy
 import json
 import os
+import shutil
+import subprocess
 import sys
 import urllib.error
 import urllib.request
@@ -273,6 +275,22 @@ def evaluate_workflow_standards(repo_root: Path, cfg: dict[str, Any]) -> list[Ch
                         "weekly-base-rebuild.yml must define a schedule trigger and upstream digest check",
                     )
                 )
+
+    if standards.get("require_actionlint", False) and wf_dir.exists():
+        actionlint_bin = shutil.which("actionlint")
+        wf_files = sorted(list(wf_dir.glob("*.yml")) + list(wf_dir.glob("*.yaml")))
+        if actionlint_bin and wf_files:
+            proc = subprocess.run(
+                [actionlint_bin, *[str(p) for p in wf_files]],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if proc.returncode == 0:
+                findings.append(CheckFinding("workflow:actionlint", "OK", "actionlint passed on all workflows"))
+            else:
+                detail = (proc.stdout or proc.stderr or "actionlint failed").strip().splitlines()[0]
+                findings.append(CheckFinding("workflow:actionlint", "FAIL", detail))
     return findings
 
 
