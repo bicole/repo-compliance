@@ -46,6 +46,24 @@ jobs:
       - name: Install PyYAML
         run: python -m pip install --quiet pyyaml
 
+      - name: Run actionlint on target workflows
+        shell: bash
+        run: |
+          if compgen -G "target/.github/workflows/*.yml" >/dev/null || compgen -G "target/.github/workflows/*.yaml" >/dev/null; then
+            ACTIONLINT_VERSION="1.7.7"
+            curl -sSfL "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz" | tar -xz -C /tmp actionlint
+            CFG_ARG=()
+            if [[ -f target/.github/actionlint.yaml ]]; then
+              CFG_ARG=(-config-file target/.github/actionlint.yaml)
+            elif [[ -f target/.github/actionlint.yml ]]; then
+              CFG_ARG=(-config-file target/.github/actionlint.yml)
+            else
+              printf 'self-hosted-runner:\n  labels:\n    - homelab\n' > /tmp/actionlint.yaml
+              CFG_ARG=(-config-file /tmp/actionlint.yaml)
+            fi
+            /tmp/actionlint "${CFG_ARG[@]}" target/.github/workflows/*.y*ml
+          fi
+
       - name: Evaluate repository compliance
         env:
           GH_TOKEN: ${{ secrets.GH_CONFIG_TOKEN || github.token }}

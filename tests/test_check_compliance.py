@@ -170,3 +170,32 @@ def test_release_please_rebase_and_auto_merge_checks(tmp_path: Path) -> None:
     good = evaluate_workflow_standards(tmp_path, cfg)
     assert any(f.category == "workflow:release-please-rebase" and f.status == "OK" for f in good)
     assert any(f.category == "workflow:auto-merge-release" and f.status == "OK" for f in good)
+
+
+def test_actionlint_workflow_check(tmp_path: Path, monkeypatch) -> None:
+    import shutil
+    import subprocess
+
+    wf = tmp_path / ".github" / "workflows"
+    wf.mkdir(parents=True)
+    (wf / "ci.yml").write_text("on: [push]\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo hi\n", encoding="utf-8")
+
+    cfg, _ = load_effective_config(None, "demo")
+    cfg["workflow_standards"]["require_actionlint"] = True
+
+    monkeypatch.setattr(shutil, "which", lambda name: "/usr/bin/actionlint" if name == "actionlint" else None)
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda *args, **kwargs: subprocess.CompletedProcess(args[0], 1, stdout="ci.yml:5:1: context \"secrets\" is not allowed here", stderr=""),
+    )
+    bad = evaluate_workflow_standards(tmp_path, cfg)
+    assert any(f.category == "workflow:actionlint" and f.status == "FAIL" and "secrets" in f.detail for f in bad)
+
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda *args, **kwargs: subprocess.CompletedProcess(args[0], 0, stdout="", stderr=""),
+    )
+    good = evaluate_workflow_standards(tmp_path, cfg)
+    assert any(f.category == "workflow:actionlint" and f.status == "OK" for f in good)
