@@ -26,6 +26,11 @@ on:
         required: false
         type: boolean
         default: false
+      use_self_hosted:
+        description: "Run check job on homelab self-hosted runner instead of ubuntu-latest"
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -34,7 +39,7 @@ permissions:
 jobs:
   check:
     name: Check Upstream Base Image Digest
-    runs-on: ubuntu-latest
+    runs-on: ${{ inputs.use_self_hosted && fromJSON('["self-hosted","linux","x64","homelab"]') || 'ubuntu-latest' }}
     outputs:
       rebuild: ${{ steps.cmp.outputs.rebuild }}
     steps:
