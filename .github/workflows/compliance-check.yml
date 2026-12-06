@@ -8,11 +8,16 @@ on:
         type: boolean
         required: false
         default: false
+      use_self_hosted:
+        description: "Run on homelab self-hosted runner instead of ubuntu-latest"
+        type: boolean
+        required: false
+        default: false
 
 jobs:
   compliance:
     name: Repo Compliance
-    runs-on: ubuntu-latest
+    runs-on: ${{ inputs.use_self_hosted && fromJSON('["self-hosted","linux","x64","homelab"]') || 'ubuntu-latest' }}
     permissions:
       contents: read
     steps:
