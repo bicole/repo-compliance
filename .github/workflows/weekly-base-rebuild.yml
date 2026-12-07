@@ -31,6 +31,11 @@ on:
         required: false
         type: boolean
         default: false
+      push_image:
+        description: Whether to push the rebuilt image to GHCR
+        required: false
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -87,6 +92,7 @@ jobs:
         uses: docker/setup-buildx-action@v3
 
       - name: Log in to GitHub Container Registry
+        if: inputs.push_image
         uses: docker/login-action@v3
         with:
           registry: ghcr.io
@@ -99,7 +105,7 @@ jobs:
         with:
           images: ghcr.io/bicole/${{ inputs.image_name }}
           tags: |
-            type=raw,value=latest
+            type=raw,value=latest,enable=${{ inputs.push_image }}
             type=sha,prefix=sha-
 
       - name: Build and push image
@@ -108,7 +114,8 @@ jobs:
           context: ${{ inputs.context_path }}
           file: ${{ inputs.context_path }}/${{ inputs.dockerfile_path }}
           platforms: linux/amd64,linux/arm64
-          push: true
+          push: ${{ inputs.push_image }}
+          outputs: ${{ !inputs.push_image && 'type=cacheonly' || '' }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
