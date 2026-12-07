@@ -129,6 +129,48 @@ def test_workflow_standards_check(tmp_path: Path) -> None:
     assert any(f.category == "workflow:release-please-config" and f.status == "OK" for f in good_rp)
 
 
+def test_docker_buildx_workflow_standards(tmp_path: Path) -> None:
+    wf = tmp_path / ".github" / "workflows"
+    wf.mkdir(parents=True)
+    (wf / "on-public.yml").write_text("on:\n  public:\njobs: {}\n", encoding="utf-8")
+    (wf / "compliance.yml").write_text("on: [pull_request]\njobs: {}\n", encoding="utf-8")
+    cfg, _ = load_effective_config(None, "demo")
+
+    (wf / "docker-publish.yml").write_text(
+        "on: [pull_request]\n"
+        "jobs:\n"
+        "  build:\n"
+        "    steps:\n"
+        "      - uses: docker/setup-buildx-action@v3\n"
+        "        with:\n"
+        "          driver: docker\n"
+        "      - uses: docker/build-push-action@v6\n"
+        "        with:\n"
+        "          push: ${{ inputs.publish == true }}\n",
+        encoding="utf-8",
+    )
+    bad = evaluate_workflow_standards(tmp_path, cfg)
+    bad_finding = next(f for f in bad if f.category == "workflow:docker-buildx")
+    assert bad_finding.status == "FAIL"
+    assert "driver: docker" in bad_finding.detail
+    assert "outputs" in bad_finding.detail
+
+    (wf / "docker-publish.yml").write_text(
+        "on: [pull_request]\n"
+        "jobs:\n"
+        "  build:\n"
+        "    steps:\n"
+        "      - uses: docker/setup-buildx-action@v3\n"
+        "      - uses: docker/build-push-action@v6\n"
+        "        with:\n"
+        "          push: ${{ inputs.publish == true }}\n"
+        "          outputs: ${{ !(inputs.publish == true) && 'type=cacheonly' || '' }}\n",
+        encoding="utf-8",
+    )
+    good = evaluate_workflow_standards(tmp_path, cfg)
+    assert any(f.category == "workflow:docker-buildx" and f.status == "OK" for f in good)
+
+
 def test_weekly_base_rebuild_standard(tmp_path: Path) -> None:
     wf = tmp_path / ".github" / "workflows"
     wf.mkdir(parents=True)

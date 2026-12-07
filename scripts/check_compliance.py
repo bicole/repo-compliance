@@ -276,6 +276,51 @@ def evaluate_workflow_standards(repo_root: Path, cfg: dict[str, Any]) -> list[Ch
                     )
                 )
 
+    if wf_dir.exists():
+        docker_issues: list[str] = []
+        has_docker_buildx = False
+        for wf_path in sorted(list(wf_dir.glob("*.yml")) + list(wf_dir.glob("*.yaml"))):
+            wf_data = yaml.safe_load(wf_path.read_text(encoding="utf-8")) or {}
+            if not isinstance(wf_data, dict):
+                continue
+            jobs = wf_data.get("jobs") or {}
+            if not isinstance(jobs, dict):
+                continue
+            for job in jobs.values():
+                if not isinstance(job, dict):
+                    continue
+                for step in job.get("steps") or []:
+                    if not isinstance(step, dict):
+                        continue
+                    uses = str(step.get("uses") or "")
+                    with_block = step.get("with") if isinstance(step.get("with"), dict) else {}
+                    if "docker/setup-buildx-action" in uses:
+                        has_docker_buildx = True
+                        if str(with_block.get("driver") or "").strip() == "docker":
+                            docker_issues.append(
+                                f"{wf_path.name}: setup-buildx-action must use docker-container driver (remove driver: docker)"
+                            )
+                    if "docker/build-push-action" in uses:
+                        has_docker_buildx = True
+                        push_val = with_block.get("push")
+                        load_val = with_block.get("load")
+                        outputs_val = str(with_block.get("outputs") or "").strip()
+                        if push_val is not True and load_val is not True and not outputs_val:
+                            docker_issues.append(
+                                f"{wf_path.name}: build-push-action with conditional/false push must set outputs (e.g. type=cacheonly)"
+                            )
+        if has_docker_buildx:
+            if docker_issues:
+                findings.append(CheckFinding("workflow:docker-buildx", "FAIL", "; ".join(docker_issues)))
+            else:
+                findings.append(
+                    CheckFinding(
+                        "workflow:docker-buildx",
+                        "OK",
+                        "Docker Buildx workflows use docker-container driver and specify outputs when push may be false",
+                    )
+                )
+
     if standards.get("require_actionlint", False) and wf_dir.exists():
         actionlint_bin = shutil.which("actionlint")
         wf_files = sorted(list(wf_dir.glob("*.yml")) + list(wf_dir.glob("*.yaml")))
