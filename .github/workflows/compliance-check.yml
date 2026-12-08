@@ -39,6 +39,7 @@ jobs:
           CONFIG_REPO: ${{ secrets.GH_CONFIG_REPO || vars.COMPLIANCE_CONFIG_REPO }}
         run: |
           if [[ -n "$GH_CONFIG_TOKEN" && -n "$CONFIG_REPO" ]]; then
+            rm -rf config
             git clone --depth=1 "https://x-access-token:${GH_CONFIG_TOKEN}@github.com/${CONFIG_REPO}.git" config || \
             echo "::warning::Could not clone central config repo; falling back to baseline compliance."
           fi
@@ -56,7 +57,7 @@ jobs:
         run: |
           if compgen -G "target/.github/workflows/*.yml" >/dev/null || compgen -G "target/.github/workflows/*.yaml" >/dev/null; then
             ACTIONLINT_VERSION="1.7.12"
-            curl -sSfL "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz" | tar -xz -C /tmp actionlint
+            curl -sSfL --retry 5 --retry-all-errors --retry-delay 3 "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz" | tar -xz -C /tmp actionlint
             CFG_ARG=()
             if [[ -f target/.github/actionlint.yaml ]]; then
               CFG_ARG=(-config-file target/.github/actionlint.yaml)
