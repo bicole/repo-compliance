@@ -32,6 +32,10 @@ BASELINE_CONFIG: dict[str, Any] = {
         "require_release_please_rebase": True,
         "require_auto_merge_release": True,
         "require_weekly_base_rebuild": False,
+        "release_batching": {
+            "mode": "immediate",
+            "schedule_cron": "0 8 * * 1",
+        },
     },
 }
 
@@ -186,8 +190,46 @@ def evaluate_workflow_standards(repo_root: Path, cfg: dict[str, Any]) -> list[Ch
                             "release.yml uses release-please without rebasing release-please--branches--main onto main",
                         )
                     )
-            if standards.get("require_auto_merge_release", True):
-                auto_merge_wf = wf_dir / "auto-merge-release.yml"
+            batch_cfg = standards.get("release_batching") or {}
+            batch_mode = str(batch_cfg.get("mode", "immediate")).strip().lower()
+            auto_merge_wf = wf_dir / "auto-merge-release.yml"
+            if batch_mode == "manual":
+                if auto_merge_wf.exists() and "workflow_run" in auto_merge_wf.read_text(encoding="utf-8", errors="ignore"):
+                    findings.append(
+                        CheckFinding(
+                            "workflow:auto-merge-release",
+                            "FAIL",
+                            "release_batching.mode=manual forbids workflow_run auto-merge in auto-merge-release.yml",
+                        )
+                    )
+                else:
+                    findings.append(
+                        CheckFinding("workflow:auto-merge-release", "OK", "release_batching.mode=manual (no automatic release merge)")
+                    )
+            elif batch_mode == "scheduled":
+                if not auto_merge_wf.exists():
+                    findings.append(
+                        CheckFinding(
+                            "workflow:auto-merge-release",
+                            "FAIL",
+                            "Missing .github/workflows/auto-merge-release.yml for scheduled release batching",
+                        )
+                    )
+                else:
+                    am_text = auto_merge_wf.read_text(encoding="utf-8", errors="ignore")
+                    if "schedule:" not in am_text or "workflow_run:" in am_text:
+                        findings.append(
+                            CheckFinding(
+                                "workflow:auto-merge-release",
+                                "FAIL",
+                                "release_batching.mode=scheduled requires 'schedule:' trigger without 'workflow_run:' in auto-merge-release.yml",
+                            )
+                        )
+                    else:
+                        findings.append(
+                            CheckFinding("workflow:auto-merge-release", "OK", "auto-merge-release.yml configured for scheduled batching")
+                        )
+            elif standards.get("require_auto_merge_release", True):
                 if auto_merge_wf.exists():
                     findings.append(
                         CheckFinding("workflow:auto-merge-release", "OK", "auto-merge-release.yml present")
