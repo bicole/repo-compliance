@@ -405,7 +405,9 @@ def evaluate_repo(
         drifted = {
             k: (repo_data.get(k), v)
             for k, v in desired_settings.items()
-            if repo_data.get(k) is not None and repo_data.get(k) != v
+            if repo_data.get(k) is not None
+            and repo_data.get(k) != v
+            and not (is_private and k == "allow_auto_merge" and v is True)
         }
         unreadable = sorted(k for k in desired_settings if repo_data.get(k) is None)
         if drifted:
