@@ -241,3 +241,26 @@ def test_actionlint_workflow_check(tmp_path: Path, monkeypatch) -> None:
     )
     good = evaluate_workflow_standards(tmp_path, cfg)
     assert any(f.category == "workflow:actionlint" and f.status == "OK" for f in good)
+
+
+def test_release_pr_reviewer_check(tmp_path: Path) -> None:
+    wf = tmp_path / ".github" / "workflows"
+    wf.mkdir(parents=True)
+    (wf / "on-public.yml").write_text("on:\n  public:\njobs: {}\n", encoding="utf-8")
+    (wf / "compliance.yml").write_text("on: [pull_request]\njobs: {}\n", encoding="utf-8")
+    (wf / "release.yml").write_text(
+        "on: [push]\njobs:\n  compliance-gate:\n    uses: bicole/repo-compliance/.github/workflows/compliance-check.yml@main\n  release-please:\n    steps:\n      - uses: googleapis/release-please-action@v4\n      - run: git merge-base --is-ancestor origin/main origin/release-please--branches--main && git rebase origin/main\n",
+        encoding="utf-8",
+    )
+    (wf / "auto-merge-release.yml").write_text("name: Auto-Merge Release PR\n", encoding="utf-8")
+    cfg, _ = load_effective_config(None, "demo")
+
+    bad = evaluate_workflow_standards(tmp_path, cfg)
+    assert any(f.category == "workflow:release-pr-reviewer" and f.status == "FAIL" for f in bad)
+
+    (wf / "release.yml").write_text(
+        "on: [push]\njobs:\n  compliance-gate:\n    uses: bicole/repo-compliance/.github/workflows/compliance-check.yml@main\n  release-please:\n    steps:\n      - uses: googleapis/release-please-action@v4\n      - run: git merge-base --is-ancestor origin/main origin/release-please--branches--main && git rebase origin/main\n      - run: gh pr edit \"$PR_NUM\" --add-reviewer bicole\n",
+        encoding="utf-8",
+    )
+    good = evaluate_workflow_standards(tmp_path, cfg)
+    assert any(f.category == "workflow:release-pr-reviewer" and f.status == "OK" for f in good)

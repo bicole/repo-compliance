@@ -30,6 +30,8 @@ BASELINE_CONFIG: dict[str, Any] = {
         "require_release_compliance_gate": True,
         "require_release_please_config_standards": True,
         "require_release_please_rebase": True,
+        "require_release_pr_reviewer": True,
+        "release_pr_reviewer": "bicole",
         "require_auto_merge_release": True,
         "require_weekly_base_rebuild": False,
         "release_batching": {
@@ -188,6 +190,29 @@ def evaluate_workflow_standards(repo_root: Path, cfg: dict[str, Any]) -> list[Ch
                             "workflow:release-please-rebase",
                             "FAIL",
                             "release.yml uses release-please without rebasing release-please--branches--main onto main",
+                        )
+                    )
+            if standards.get("require_release_pr_reviewer", True):
+                reviewer = str(standards.get("release_pr_reviewer", "bicole")).strip()
+                has_reviewer = (
+                    "release-please--branches--main" in rel_text
+                    and ("--add-reviewer" in rel_text or "requestReviewers" in rel_text)
+                    and (not reviewer or reviewer in rel_text)
+                )
+                if has_reviewer:
+                    findings.append(
+                        CheckFinding(
+                            "workflow:release-pr-reviewer",
+                            "OK",
+                            f"release.yml assigns {reviewer or 'reviewer'} to open release-please PRs",
+                        )
+                    )
+                else:
+                    findings.append(
+                        CheckFinding(
+                            "workflow:release-pr-reviewer",
+                            "FAIL",
+                            f"release.yml uses release-please without assigning reviewer '{reviewer}' on release-please--branches--main PRs",
                         )
                     )
             batch_cfg = standards.get("release_batching") or {}
