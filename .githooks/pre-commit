@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Validate staged GitHub Actions workflows with actionlint (matches Repo Compliance).
+mapfile -t WORKFLOWS < <(git diff --cached --name-only --diff-filter=ACM | grep -E '^\.github/workflows/.*\.ya?ml$' || true)
+if [[ ${#WORKFLOWS[@]} -gt 0 ]]; then
+  if command -v actionlint >/dev/null 2>&1; then
+    actionlint -ignore 'label .* is unknown' "${WORKFLOWS[@]}"
+  else
+    echo "pre-commit: actionlint not found on PATH; run 'actionlint .github/workflows/*.yml' before pushing." >&2
+  fi
+fi

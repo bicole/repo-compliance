@@ -39,6 +39,9 @@ BASELINE_CONFIG: dict[str, Any] = {
             "schedule_cron": "0 8 * * 1",
         },
     },
+    "engineering_standards": {
+        "require_pre_commit_hooks": False,
+    },
 }
 
 
@@ -356,19 +359,33 @@ def evaluate_workflow_standards(repo_root: Path, cfg: dict[str, Any]) -> list[Ch
             for job in jobs.values():
                 if not isinstance(job, dict):
                     continue
+                runs_on_str = str(job.get("runs-on") or "")
+                is_self_hosted = "self-hosted" in runs_on_str
+                job_uses_buildx = False
+                sets_docker_config_env = False
+                job_env = job.get("env") if isinstance(job.get("env"), dict) else {}
+                if "runner." in str(job_env.get("DOCKER_CONFIG") or ""):
+                    docker_issues.append(
+                        f"{wf_path.name}: DOCKER_CONFIG must be set via GITHUB_ENV in a step, not runner.* in job env"
+                    )
                 for step in job.get("steps") or []:
                     if not isinstance(step, dict):
                         continue
                     uses = str(step.get("uses") or "")
+                    run_cmd = str(step.get("run") or "")
+                    if "DOCKER_CONFIG" in run_cmd and "GITHUB_ENV" in run_cmd:
+                        sets_docker_config_env = True
                     with_block = step.get("with") if isinstance(step.get("with"), dict) else {}
                     if "docker/setup-buildx-action" in uses:
                         has_docker_buildx = True
+                        job_uses_buildx = True
                         if str(with_block.get("driver") or "").strip() == "docker":
                             docker_issues.append(
                                 f"{wf_path.name}: setup-buildx-action must use docker-container driver (remove driver: docker)"
                             )
                     if "docker/build-push-action" in uses:
                         has_docker_buildx = True
+                        job_uses_buildx = True
                         push_val = with_block.get("push")
                         load_val = with_block.get("load")
                         outputs_val = str(with_block.get("outputs") or "").strip()
@@ -376,6 +393,10 @@ def evaluate_workflow_standards(repo_root: Path, cfg: dict[str, Any]) -> list[Ch
                             docker_issues.append(
                                 f"{wf_path.name}: build-push-action with conditional/false push must set outputs (e.g. type=cacheonly)"
                             )
+                if job_uses_buildx and is_self_hosted and not sets_docker_config_env:
+                    docker_issues.append(
+                        f"{wf_path.name}: self-hosted Docker Buildx job must isolate DOCKER_CONFIG via GITHUB_ENV"
+                    )
         if has_docker_buildx:
             if docker_issues:
                 findings.append(CheckFinding("workflow:docker-buildx", "FAIL", "; ".join(docker_issues)))
@@ -403,6 +424,37 @@ def evaluate_workflow_standards(repo_root: Path, cfg: dict[str, Any]) -> list[Ch
             else:
                 detail = (proc.stdout or proc.stderr or "actionlint failed").strip().splitlines()[0]
                 findings.append(CheckFinding("workflow:actionlint", "FAIL", detail))
+
+    eng_standards = cfg.get("engineering_standards", {})
+    if eng_standards.get("require_pre_commit_hooks", False) and wf_dir.exists():
+        wf_files = list(wf_dir.glob("*.yml")) + list(wf_dir.glob("*.yaml"))
+        if wf_files:
+            hook_issues: list[str] = []
+            pre_commit_path = repo_root / ".githooks" / "pre-commit"
+            if not pre_commit_path.exists():
+                hook_issues.append("Missing .githooks/pre-commit")
+            else:
+                hook_text = pre_commit_path.read_text(encoding="utf-8", errors="ignore")
+                if "actionlint" not in hook_text:
+                    hook_issues.append(".githooks/pre-commit must run actionlint on staged workflows")
+            agents_path = repo_root / "AGENTS.md"
+            if not agents_path.exists():
+                hook_issues.append("Missing AGENTS.md")
+            else:
+                agents_text = agents_path.read_text(encoding="utf-8", errors="ignore")
+                if "core.hooksPath" not in agents_text and ".githooks" not in agents_text:
+                    hook_issues.append("AGENTS.md must document configuring git core.hooksPath .githooks")
+            if hook_issues:
+                findings.append(CheckFinding("workflow:pre-commit-hooks", "FAIL", "; ".join(hook_issues)))
+            else:
+                findings.append(
+                    CheckFinding(
+                        "workflow:pre-commit-hooks",
+                        "OK",
+                        ".githooks/pre-commit actionlint hook and AGENTS.md setup note present",
+                    )
+                )
+
     return findings
 
 

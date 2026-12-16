@@ -264,3 +264,69 @@ def test_release_pr_reviewer_check(tmp_path: Path) -> None:
     )
     good = evaluate_workflow_standards(tmp_path, cfg)
     assert any(f.category == "workflow:release-pr-reviewer" and f.status == "OK" for f in good)
+
+
+def test_docker_buildx_self_hosted_docker_config_isolation(tmp_path: Path) -> None:
+    wf = tmp_path / ".github" / "workflows"
+    wf.mkdir(parents=True)
+    (wf / "on-public.yml").write_text("on:\n  public:\njobs: {}\n", encoding="utf-8")
+    (wf / "compliance.yml").write_text("on: [pull_request]\njobs: {}\n", encoding="utf-8")
+    cfg, _ = load_effective_config(None, "demo")
+
+    (wf / "docker-publish.yml").write_text(
+        "on: [pull_request]\n"
+        "jobs:\n"
+        "  build:\n"
+        "    runs-on: [self-hosted, linux, x64, homelab]\n"
+        "    steps:\n"
+        "      - uses: docker/setup-buildx-action@v3\n"
+        "      - uses: docker/build-push-action@v6\n"
+        "        with:\n"
+        "          push: false\n"
+        "          outputs: type=cacheonly\n",
+        encoding="utf-8",
+    )
+    bad = evaluate_workflow_standards(tmp_path, cfg)
+    bad_finding = next(f for f in bad if f.category == "workflow:docker-buildx")
+    assert bad_finding.status == "FAIL"
+    assert "DOCKER_CONFIG" in bad_finding.detail
+
+    (wf / "docker-publish.yml").write_text(
+        "on: [pull_request]\n"
+        "jobs:\n"
+        "  build:\n"
+        "    runs-on: [self-hosted, linux, x64, homelab]\n"
+        "    steps:\n"
+        "      - run: echo \"DOCKER_CONFIG=${RUNNER_TEMP}/docker-config\" >> \"$GITHUB_ENV\"\n"
+        "      - uses: docker/setup-buildx-action@v3\n"
+        "      - uses: docker/build-push-action@v6\n"
+        "        with:\n"
+        "          push: false\n"
+        "          outputs: type=cacheonly\n",
+        encoding="utf-8",
+    )
+    good = evaluate_workflow_standards(tmp_path, cfg)
+    assert any(f.category == "workflow:docker-buildx" and f.status == "OK" for f in good)
+
+
+def test_pre_commit_hooks_standard(tmp_path: Path) -> None:
+    wf = tmp_path / ".github" / "workflows"
+    wf.mkdir(parents=True)
+    (wf / "on-public.yml").write_text("on:\n  public:\njobs: {}\n", encoding="utf-8")
+    (wf / "compliance.yml").write_text("on: [pull_request]\njobs: {}\n", encoding="utf-8")
+    cfg, _ = load_effective_config(None, "demo")
+    cfg["engineering_standards"] = {"require_pre_commit_hooks": True}
+
+    bad = evaluate_workflow_standards(tmp_path, cfg)
+    bad_finding = next(f for f in bad if f.category == "workflow:pre-commit-hooks")
+    assert bad_finding.status == "FAIL"
+    assert ".githooks/pre-commit" in bad_finding.detail
+    assert "AGENTS.md" in bad_finding.detail
+
+    hooks_dir = tmp_path / ".githooks"
+    hooks_dir.mkdir()
+    (hooks_dir / "pre-commit").write_text("#!/usr/bin/env bash\nactionlint \"$@\"\n", encoding="utf-8")
+    (tmp_path / "AGENTS.md").write_text("Run `git config core.hooksPath .githooks`.\n", encoding="utf-8")
+
+    good = evaluate_workflow_standards(tmp_path, cfg)
+    assert any(f.category == "workflow:pre-commit-hooks" and f.status == "OK" for f in good)
