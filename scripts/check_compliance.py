@@ -29,6 +29,7 @@ BASELINE_CONFIG: dict[str, Any] = {
         "require_on_public_workflow": True,
         "require_compliance_workflow": True,
         "require_compliance_schedule": False,
+        "forbid_redundant_compliance_push": False,
         "require_release_compliance_gate": True,
         "require_release_please_config_standards": True,
         "require_release_please_rebase": True,
@@ -211,28 +212,43 @@ def evaluate_workflow_standards(repo_root: Path, cfg: dict[str, Any]) -> list[Ch
             else:
                 findings.append(CheckFinding("workflow:on-public", "FAIL", "on-public.yml lacks 'public' trigger"))
 
+    release_wf = wf_dir / "release.yml"
+    release_has_compliance_gate = False
+    if release_wf.exists():
+        _rel_text = release_wf.read_text(encoding="utf-8")
+        _rel_data = yaml.safe_load(_rel_text) or {}
+        _rel_jobs = _rel_data.get("jobs", {}) if isinstance(_rel_data, dict) else {}
+        release_has_compliance_gate = "compliance-gate" in _rel_jobs or "compliance-check.yml" in _rel_text
+
     if standards.get("require_compliance_workflow", True):
         comp_wf = wf_dir / "compliance.yml"
         if not comp_wf.exists():
             findings.append(CheckFinding("workflow:compliance", "FAIL", "Missing .github/workflows/compliance.yml"))
-        elif standards.get("require_compliance_schedule", False):
+        else:
             comp_data = yaml.safe_load(comp_wf.read_text(encoding="utf-8")) or {}
             comp_on = comp_data.get("on") or comp_data.get(True)
-            has_schedule = isinstance(comp_on, dict) and "schedule" in comp_on
-            if has_schedule:
-                findings.append(CheckFinding("workflow:compliance", "OK", "compliance.yml present with schedule trigger"))
-            else:
-                findings.append(
-                    CheckFinding(
-                        "workflow:compliance",
-                        "FAIL",
-                        "compliance.yml must define a schedule trigger when require_compliance_schedule is enabled",
+            comp_issues: list[str] = []
+            if standards.get("require_compliance_schedule", False):
+                has_schedule = isinstance(comp_on, dict) and "schedule" in comp_on
+                if not has_schedule:
+                    comp_issues.append(
+                        "compliance.yml must define a schedule trigger when require_compliance_schedule is enabled"
                     )
+            if standards.get("forbid_redundant_compliance_push", False) and release_has_compliance_gate:
+                has_push = comp_on == "push" or (isinstance(comp_on, (list, dict)) and "push" in comp_on)
+                if has_push:
+                    comp_issues.append(
+                        "compliance.yml must not trigger on push when release.yml already enforces compliance-gate"
+                    )
+            if comp_issues:
+                findings.append(CheckFinding("workflow:compliance", "FAIL", "; ".join(comp_issues)))
+            else:
+                detail = (
+                    "compliance.yml present with schedule trigger"
+                    if standards.get("require_compliance_schedule", False)
+                    else "compliance.yml present"
                 )
-        else:
-            findings.append(CheckFinding("workflow:compliance", "OK", "compliance.yml present"))
-
-    release_wf = wf_dir / "release.yml"
+                findings.append(CheckFinding("workflow:compliance", "OK", detail))
     if release_wf.exists() and standards.get("require_release_compliance_gate", True):
         rel_text = release_wf.read_text(encoding="utf-8")
         rel_data = yaml.safe_load(rel_text) or {}
