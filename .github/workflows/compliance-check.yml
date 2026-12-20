@@ -39,9 +39,20 @@ jobs:
           CONFIG_REPO: ${{ secrets.GH_CONFIG_REPO || vars.COMPLIANCE_CONFIG_REPO }}
         run: |
           if [[ -n "$GH_CONFIG_TOKEN" && -n "$CONFIG_REPO" ]]; then
-            rm -rf config
-            git clone --depth=1 "https://x-access-token:${GH_CONFIG_TOKEN}@github.com/${CONFIG_REPO}.git" config || \
-            echo "::warning::Could not clone central config repo; falling back to baseline compliance."
+            CLONED=0
+            for attempt in 1 2 3; do
+              rm -rf config
+              if git clone --depth=1 "https://x-access-token:${GH_CONFIG_TOKEN}@github.com/${CONFIG_REPO}.git" config; then
+                CLONED=1
+                break
+              fi
+              if [[ "$attempt" -lt 3 ]]; then
+                sleep 5
+              fi
+            done
+            if [[ "$CLONED" -ne 1 ]]; then
+              echo "::warning::Could not clone central config repo after 3 attempts; falling back to baseline compliance."
+            fi
           fi
 
       - name: Set up Python
@@ -50,7 +61,7 @@ jobs:
           python-version: "3.12"
 
       - name: Install PyYAML
-        run: python -m pip install --quiet pyyaml
+        run: python -m pip install --quiet --retries 5 pyyaml
 
       - name: Cache actionlint binary
         id: cache-actionlint

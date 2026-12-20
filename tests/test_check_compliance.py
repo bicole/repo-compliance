@@ -330,3 +330,124 @@ def test_pre_commit_hooks_standard(tmp_path: Path) -> None:
 
     good = evaluate_workflow_standards(tmp_path, cfg)
     assert any(f.category == "workflow:pre-commit-hooks" and f.status == "OK" for f in good)
+
+
+def test_pre_commit_lockfile_hook_must_cover_package_lock(tmp_path: Path) -> None:
+    wf = tmp_path / ".github" / "workflows"
+    wf.mkdir(parents=True)
+    (wf / "on-public.yml").write_text("on:\n  public:\njobs: {}\n", encoding="utf-8")
+    (wf / "compliance.yml").write_text("on: [pull_request]\njobs: {}\n", encoding="utf-8")
+    hooks_dir = tmp_path / ".githooks"
+    hooks_dir.mkdir()
+    (tmp_path / "AGENTS.md").write_text("Run `git config core.hooksPath .githooks`.\n", encoding="utf-8")
+    cfg, _ = load_effective_config(None, "demo")
+    cfg["engineering_standards"] = {"require_pre_commit_hooks": True}
+
+    (hooks_dir / "pre-commit").write_text(
+        "#!/usr/bin/env bash\n"
+        "if git diff --cached --name-only | grep -qx 'package.json'; then\n"
+        "  npm ci --dry-run\n"
+        "fi\n"
+        "actionlint .github/workflows/*.yml\n",
+        encoding="utf-8",
+    )
+    bad = evaluate_workflow_standards(tmp_path, cfg)
+    bad_finding = next(f for f in bad if f.category == "workflow:pre-commit-hooks")
+    assert bad_finding.status == "FAIL"
+    assert "package-lock.json" in bad_finding.detail
+
+    (hooks_dir / "pre-commit").write_text(
+        "#!/usr/bin/env bash\n"
+        "if git diff --cached --name-only | grep -Eq '^(package\\.json|package-lock\\.json)$'; then\n"
+        "  npm ci --dry-run\n"
+        "fi\n"
+        "actionlint .github/workflows/*.yml\n",
+        encoding="utf-8",
+    )
+    good = evaluate_workflow_standards(tmp_path, cfg)
+    assert any(f.category == "workflow:pre-commit-hooks" and f.status == "OK" for f in good)
+
+
+def test_release_pr_reviewer_component_branch_check(tmp_path: Path) -> None:
+    wf = tmp_path / ".github" / "workflows"
+    wf.mkdir(parents=True)
+    (wf / "on-public.yml").write_text("on:\n  public:\njobs: {}\n", encoding="utf-8")
+    (wf / "compliance.yml").write_text("on: [pull_request]\njobs: {}\n", encoding="utf-8")
+    (wf / "auto-merge-release.yml").write_text("name: Auto-Merge Release PR\n", encoding="utf-8")
+    (tmp_path / "release-please-config.json").write_text(
+        '{"release-type": "node", "always-update": true, "changelog-sections": ['
+        '{"type":"feat","section":"F"},{"type":"fix","section":"B"},{"type":"perf","section":"P"},'
+        '{"type":"revert","section":"R"},{"type":"refactor","section":"Ref"},{"type":"docs","section":"D"},'
+        '{"type":"test","section":"T"},{"type":"build","section":"Bu"},{"type":"ci","section":"C"},'
+        '{"type":"chore","section":"Ch","hidden":true}]}\n',
+        encoding="utf-8",
+    )
+    cfg, _ = load_effective_config(None, "demo")
+
+    (wf / "release.yml").write_text(
+        "on: [push]\njobs:\n  compliance-gate:\n    uses: bicole/repo-compliance/.github/workflows/compliance-check.yml@main\n  release-please:\n    steps:\n      - uses: googleapis/release-please-action@v4\n      - run: git rebase origin/main && gh pr list --head \"release-please--branches--main\" && gh pr edit --add-reviewer bicole\n",
+        encoding="utf-8",
+    )
+    bad = evaluate_workflow_standards(tmp_path, cfg)
+    bad_finding = next(f for f in bad if f.category == "workflow:release-pr-reviewer")
+    assert bad_finding.status == "FAIL"
+    assert "startswith" in bad_finding.detail
+
+    (wf / "release.yml").write_text(
+        "on: [push]\njobs:\n  compliance-gate:\n    uses: bicole/repo-compliance/.github/workflows/compliance-check.yml@main\n  release-please:\n    steps:\n      - uses: googleapis/release-please-action@v4\n      - run: git rebase origin/main && jq 'select(.headRefName | startswith(\"release-please--branches--main\"))' && gh pr edit --add-reviewer bicole\n",
+        encoding="utf-8",
+    )
+    good = evaluate_workflow_standards(tmp_path, cfg)
+    assert any(f.category == "workflow:release-pr-reviewer" and f.status == "OK" for f in good)
+
+
+def test_compliance_schedule_opt_in_check(tmp_path: Path) -> None:
+    wf = tmp_path / ".github" / "workflows"
+    wf.mkdir(parents=True)
+    (wf / "on-public.yml").write_text("on:\n  public:\njobs: {}\n", encoding="utf-8")
+    (wf / "compliance.yml").write_text("on:\n  pull_request:\n    branches: [main]\njobs: {}\n", encoding="utf-8")
+    cfg, _ = load_effective_config(None, "demo")
+    cfg["workflow_standards"]["require_compliance_schedule"] = True
+
+    bad = evaluate_workflow_standards(tmp_path, cfg)
+    assert any(f.category == "workflow:compliance" and f.status == "FAIL" for f in bad)
+
+    (wf / "compliance.yml").write_text(
+        "on:\n  pull_request:\n    branches: [main]\n  schedule:\n    - cron: '0 9 * * 1'\njobs: {}\n",
+        encoding="utf-8",
+    )
+    good = evaluate_workflow_standards(tmp_path, cfg)
+    assert any(f.category == "workflow:compliance" and f.status == "OK" for f in good)
+
+
+def test_github_client_retries_transient_http_errors(monkeypatch) -> None:
+    import io
+    import urllib.error
+    import urllib.request
+
+    calls = {"n": 0}
+
+    class _FakeResp:
+        status = 200
+
+        def read(self) -> bytes:
+            return b'{"ok": true}'
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    def fake_urlopen(req, timeout=30):
+        calls["n"] += 1
+        if calls["n"] < 2:
+            raise urllib.error.HTTPError(req.full_url, 502, "Bad Gateway", {}, io.BytesIO(b'{"message":"bad gateway"}'))
+        return _FakeResp()
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    client = GitHubClient(token="t", max_retries=3, backoff_base=0.0)
+    status, body = client.request("GET", "/repos/bicole/demo")
+    assert status == 200
+    assert body == {"ok": True}
+    assert calls["n"] == 2
