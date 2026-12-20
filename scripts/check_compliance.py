@@ -7,6 +7,7 @@ import os
 import shutil
 import subprocess
 import sys
+import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
@@ -27,6 +28,7 @@ BASELINE_CONFIG: dict[str, Any] = {
     "workflow_standards": {
         "require_on_public_workflow": True,
         "require_compliance_workflow": True,
+        "require_compliance_schedule": False,
         "require_release_compliance_gate": True,
         "require_release_please_config_standards": True,
         "require_release_please_rebase": True,
@@ -79,9 +81,20 @@ def load_effective_config(config_dir: Path | None, repo_name: str) -> tuple[dict
 
 
 class GitHubClient:
-    def __init__(self, token: str | None = None, api_base: str = "https://api.github.com") -> None:
+    TRANSIENT_STATUSES = {429, 502, 503, 504}
+
+    def __init__(
+        self,
+        token: str | None = None,
+        api_base: str = "https://api.github.com",
+        *,
+        max_retries: int = 3,
+        backoff_base: float = 2.0,
+    ) -> None:
         self.token = token or os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN") or ""
         self.api_base = api_base.rstrip("/")
+        self.max_retries = max(1, max_retries)
+        self.backoff_base = backoff_base
 
     def request(self, method: str, path: str) -> tuple[int, Any]:
         url = f"{self.api_base}/{path.lstrip('/')}"
@@ -92,18 +105,33 @@ class GitHubClient:
         }
         if self.token:
             headers["Authorization"] = f"Bearer {self.token}"
-        req = urllib.request.Request(url, headers=headers, method=method)
-        try:
-            with urllib.request.urlopen(req, timeout=30) as resp:
-                raw = resp.read().decode("utf-8")
-                return resp.status, (json.loads(raw) if raw else None)
-        except urllib.error.HTTPError as exc:
-            raw = exc.read().decode("utf-8", errors="replace")
+
+        last_status = 0
+        last_body: Any = {"message": "request failed"}
+        for attempt in range(1, self.max_retries + 1):
+            req = urllib.request.Request(url, headers=headers, method=method)
             try:
-                parsed = json.loads(raw) if raw else {}
-            except json.JSONDecodeError:
-                parsed = {"message": raw}
-            return exc.code, parsed
+                with urllib.request.urlopen(req, timeout=30) as resp:
+                    raw = resp.read().decode("utf-8")
+                    return resp.status, (json.loads(raw) if raw else None)
+            except urllib.error.HTTPError as exc:
+                raw = exc.read().decode("utf-8", errors="replace")
+                try:
+                    parsed = json.loads(raw) if raw else {}
+                except json.JSONDecodeError:
+                    parsed = {"message": raw}
+                last_status, last_body = exc.code, parsed
+                if exc.code in self.TRANSIENT_STATUSES and attempt < self.max_retries:
+                    time.sleep(self.backoff_base * attempt)
+                    continue
+                return exc.code, parsed
+            except urllib.error.URLError as exc:
+                last_status, last_body = 0, {"message": str(exc.reason)}
+                if attempt < self.max_retries:
+                    time.sleep(self.backoff_base * attempt)
+                    continue
+                return last_status, last_body
+        return last_status, last_body
 
 
 @dataclass
@@ -137,6 +165,30 @@ def extract_ruleset_checks(ruleset_detail: dict[str, Any]) -> set[str]:
     return set()
 
 
+def _uses_component_release_branch(repo_root: Path) -> bool:
+    rp_cfg = repo_root / "release-please-config.json"
+    if not rp_cfg.exists():
+        return False
+    try:
+        rp_data = json.loads(rp_cfg.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return False
+    if not isinstance(rp_data, dict):
+        return False
+    if str(rp_data.get("release-type") or "").strip().lower() == "node":
+        return True
+    packages = rp_data.get("packages")
+    if isinstance(packages, dict):
+        for pkg in packages.values():
+            if not isinstance(pkg, dict):
+                continue
+            if str(pkg.get("release-type") or "").strip().lower() == "node":
+                return True
+            if str(pkg.get("component") or "").strip():
+                return True
+    return False
+
+
 def evaluate_workflow_standards(repo_root: Path, cfg: dict[str, Any]) -> list[CheckFinding]:
     findings: list[CheckFinding] = []
     standards = cfg.get("workflow_standards", {})
@@ -161,10 +213,24 @@ def evaluate_workflow_standards(repo_root: Path, cfg: dict[str, Any]) -> list[Ch
 
     if standards.get("require_compliance_workflow", True):
         comp_wf = wf_dir / "compliance.yml"
-        if comp_wf.exists():
-            findings.append(CheckFinding("workflow:compliance", "OK", "compliance.yml present"))
-        else:
+        if not comp_wf.exists():
             findings.append(CheckFinding("workflow:compliance", "FAIL", "Missing .github/workflows/compliance.yml"))
+        elif standards.get("require_compliance_schedule", False):
+            comp_data = yaml.safe_load(comp_wf.read_text(encoding="utf-8")) or {}
+            comp_on = comp_data.get("on") or comp_data.get(True)
+            has_schedule = isinstance(comp_on, dict) and "schedule" in comp_on
+            if has_schedule:
+                findings.append(CheckFinding("workflow:compliance", "OK", "compliance.yml present with schedule trigger"))
+            else:
+                findings.append(
+                    CheckFinding(
+                        "workflow:compliance",
+                        "FAIL",
+                        "compliance.yml must define a schedule trigger when require_compliance_schedule is enabled",
+                    )
+                )
+        else:
+            findings.append(CheckFinding("workflow:compliance", "OK", "compliance.yml present"))
 
     release_wf = wf_dir / "release.yml"
     if release_wf.exists() and standards.get("require_release_compliance_gate", True):
@@ -202,12 +268,28 @@ def evaluate_workflow_standards(repo_root: Path, cfg: dict[str, Any]) -> list[Ch
                     and ("--add-reviewer" in rel_text or "requestReviewers" in rel_text)
                     and (not reviewer or reviewer in rel_text)
                 )
-                if has_reviewer:
+                exact_head_bug = (
+                    _uses_component_release_branch(repo_root)
+                    and (
+                        '--head "release-please--branches--main"' in rel_text
+                        or "--head release-please--branches--main " in rel_text
+                    )
+                    and 'startswith("release-please--branches--main")' not in rel_text
+                )
+                if has_reviewer and not exact_head_bug:
                     findings.append(
                         CheckFinding(
                             "workflow:release-pr-reviewer",
                             "OK",
                             f"release.yml assigns {reviewer or 'reviewer'} to open release-please PRs",
+                        )
+                    )
+                elif exact_head_bug:
+                    findings.append(
+                        CheckFinding(
+                            "workflow:release-pr-reviewer",
+                            "FAIL",
+                            "release.yml filters --head \"release-please--branches--main\" exactly, missing component release branches; match headRefName with startswith(\"release-please--branches--main\")",
                         )
                     )
                 else:
@@ -437,6 +519,14 @@ def evaluate_workflow_standards(repo_root: Path, cfg: dict[str, Any]) -> list[Ch
                 hook_text = pre_commit_path.read_text(encoding="utf-8", errors="ignore")
                 if "actionlint" not in hook_text:
                     hook_issues.append(".githooks/pre-commit must run actionlint on staged workflows")
+                if (
+                    "npm ci --dry-run" in hook_text
+                    and "package.json" in hook_text
+                    and "package-lock" not in hook_text.split("npm ci --dry-run", 1)[0]
+                ):
+                    hook_issues.append(
+                        ".githooks/pre-commit lockfile check must trigger on both package.json and package-lock.json"
+                    )
             agents_path = repo_root / "AGENTS.md"
             if not agents_path.exists():
                 hook_issues.append("Missing AGENTS.md")

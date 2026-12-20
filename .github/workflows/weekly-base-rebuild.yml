@@ -57,7 +57,22 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
-      - name: Log in to GitHub Container Registry
+      - name: Log in to GitHub Container Registry (attempt 1)
+        id: check_login_1
+        continue-on-error: true
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Backoff before GHCR login retry
+        if: steps.check_login_1.outcome != 'success'
+        shell: bash
+        run: sleep 10
+
+      - name: Log in to GitHub Container Registry (attempt 2)
+        if: steps.check_login_1.outcome != 'success'
         uses: docker/login-action@v3
         with:
           registry: ghcr.io
@@ -72,7 +87,20 @@ jobs:
             echo "rebuild=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          UPSTREAM="$(docker buildx imagetools inspect "${{ inputs.base_image }}" | awk '/Digest:/ && !found {print $2; found=1}')"
+          UPSTREAM=""
+          for attempt in 1 2 3; do
+            UPSTREAM="$(docker buildx imagetools inspect "${{ inputs.base_image }}" 2>/dev/null | awk '/Digest:/ && !found {print $2; found=1}' || true)"
+            if [[ -n "$UPSTREAM" ]]; then
+              break
+            fi
+            if [[ "$attempt" -lt 3 ]]; then
+              sleep 10
+            fi
+          done
+          if [[ -z "$UPSTREAM" ]]; then
+            echo "::error::Failed to inspect upstream base image digest for ${{ inputs.base_image }} after 3 attempts."
+            exit 1
+          fi
           CUR="$(docker buildx imagetools inspect "ghcr.io/bicole/${{ inputs.image_name }}:latest" --raw 2>/dev/null \
             | grep -oE 'org\.opencontainers\.image\.base\.digest[^a-zA-Z0-9]*sha256:[a-f0-9]+' \
             | grep -oE 'sha256:[a-f0-9]+' | head -n 1 || true)"
@@ -103,8 +131,23 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
-      - name: Log in to GitHub Container Registry
+      - name: Log in to GitHub Container Registry (attempt 1)
+        id: rebuild_login_1
         if: inputs.push_image
+        continue-on-error: true
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Backoff before GHCR login retry
+        if: inputs.push_image && steps.rebuild_login_1.outcome != 'success'
+        shell: bash
+        run: sleep 10
+
+      - name: Log in to GitHub Container Registry (attempt 2)
+        if: inputs.push_image && steps.rebuild_login_1.outcome != 'success'
         uses: docker/login-action@v3
         with:
           registry: ghcr.io
@@ -120,7 +163,28 @@ jobs:
             type=raw,value=latest,enable=${{ inputs.push_image }}
             type=sha,prefix=sha-
 
-      - name: Build and push image
+      - name: Build and push image (attempt 1)
+        id: build_1
+        continue-on-error: true
+        uses: docker/build-push-action@v6
+        with:
+          context: ${{ inputs.context_path }}
+          file: ${{ inputs.context_path }}/${{ inputs.dockerfile_path }}
+          platforms: linux/amd64,linux/arm64
+          push: ${{ inputs.push_image }}
+          outputs: ${{ !inputs.push_image && 'type=cacheonly' || '' }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Backoff before Docker rebuild retry
+        if: steps.build_1.outcome != 'success'
+        shell: bash
+        run: sleep 15
+
+      - name: Build and push image (attempt 2)
+        if: steps.build_1.outcome != 'success'
         uses: docker/build-push-action@v6
         with:
           context: ${{ inputs.context_path }}
