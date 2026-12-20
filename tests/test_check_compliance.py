@@ -309,6 +309,58 @@ def test_docker_buildx_self_hosted_docker_config_isolation(tmp_path: Path) -> No
     assert any(f.category == "workflow:docker-buildx" and f.status == "OK" for f in good)
 
 
+def test_trivy_self_hosted_remote_digest_check(tmp_path: Path) -> None:
+    wf = tmp_path / ".github" / "workflows"
+    wf.mkdir(parents=True)
+    (wf / "on-public.yml").write_text("on:\n  public:\njobs: {}\n", encoding="utf-8")
+    (wf / "compliance.yml").write_text("on: [pull_request]\njobs: {}\n", encoding="utf-8")
+    cfg, _ = load_effective_config(None, "demo")
+
+    (wf / "docker-publish.yml").write_text(
+        "on: [pull_request]\n"
+        "jobs:\n"
+        "  build:\n"
+        "    runs-on: [self-hosted, linux, x64, homelab]\n"
+        "    steps:\n"
+        "      - run: echo \"DOCKER_CONFIG=${RUNNER_TEMP}/docker-config\" >> \"$GITHUB_ENV\"\n"
+        "      - uses: docker/setup-buildx-action@v3\n"
+        "      - uses: docker/build-push-action@v6\n"
+        "        with:\n"
+        "          push: true\n"
+        "      - uses: aquasecurity/trivy-action@v0.36.0\n"
+        "        with:\n"
+        "          image-ref: ghcr.io/bicole/demo:latest\n",
+        encoding="utf-8",
+    )
+    bad = evaluate_workflow_standards(tmp_path, cfg)
+    bad_finding = next(f for f in bad if f.category == "workflow:docker-buildx")
+    assert bad_finding.status == "FAIL"
+    assert "TRIVY_IMAGE_SRC" in bad_finding.detail
+    assert "immutable digest" in bad_finding.detail
+
+    (wf / "docker-publish.yml").write_text(
+        "on: [pull_request]\n"
+        "jobs:\n"
+        "  build:\n"
+        "    runs-on: [self-hosted, linux, x64, homelab]\n"
+        "    steps:\n"
+        "      - run: echo \"DOCKER_CONFIG=${RUNNER_TEMP}/docker-config\" >> \"$GITHUB_ENV\"\n"
+        "      - uses: docker/setup-buildx-action@v3\n"
+        "      - id: build\n"
+        "        uses: docker/build-push-action@v6\n"
+        "        with:\n"
+        "          push: true\n"
+        "      - uses: aquasecurity/trivy-action@v0.36.0\n"
+        "        env:\n"
+        "          TRIVY_IMAGE_SRC: remote\n"
+        "        with:\n"
+        "          image-ref: ghcr.io/bicole/demo@${{ steps.build.outputs.digest }}\n",
+        encoding="utf-8",
+    )
+    good = evaluate_workflow_standards(tmp_path, cfg)
+    assert any(f.category == "workflow:docker-buildx" and f.status == "OK" for f in good)
+
+
 def test_pre_commit_hooks_standard(tmp_path: Path) -> None:
     wf = tmp_path / ".github" / "workflows"
     wf.mkdir(parents=True)

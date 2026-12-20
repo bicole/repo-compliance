@@ -491,6 +491,22 @@ def evaluate_workflow_standards(repo_root: Path, cfg: dict[str, Any]) -> list[Ch
                             docker_issues.append(
                                 f"{wf_path.name}: build-push-action with conditional/false push must set outputs (e.g. type=cacheonly)"
                             )
+                    if is_self_hosted and "aquasecurity/trivy-action" in uses:
+                        image_ref = str(with_block.get("image-ref") or "").strip()
+                        if image_ref:
+                            has_docker_buildx = True
+                            step_env = step.get("env") if isinstance(step.get("env"), dict) else {}
+                            trivy_src = str(
+                                step_env.get("TRIVY_IMAGE_SRC") or job_env.get("TRIVY_IMAGE_SRC") or ""
+                            ).strip()
+                            if trivy_src != "remote":
+                                docker_issues.append(
+                                    f"{wf_path.name}: self-hosted trivy-action image scan must set TRIVY_IMAGE_SRC: remote"
+                                )
+                            if not ("@" in image_ref and (".outputs.digest" in image_ref or "@sha256:" in image_ref)):
+                                docker_issues.append(
+                                    f"{wf_path.name}: self-hosted trivy-action image-ref must scan by immutable digest (@${{{{ steps.<id>.outputs.digest }}}})"
+                                )
                 if job_uses_buildx and is_self_hosted and not sets_docker_config_env:
                     docker_issues.append(
                         f"{wf_path.name}: self-hosted Docker Buildx job must isolate DOCKER_CONFIG via GITHUB_ENV"
