@@ -529,3 +529,151 @@ def test_github_client_retries_transient_http_errors(monkeypatch) -> None:
     assert status == 200
     assert body == {"ok": True}
     assert calls["n"] == 2
+
+
+def test_go_toolchain_parity_check(tmp_path: Path) -> None:
+    wf = tmp_path / ".github" / "workflows"
+    wf.mkdir(parents=True)
+    (tmp_path / "go.work").write_text("go 1.25.0\n", encoding="utf-8")
+    (tmp_path / "Dockerfile").write_text("FROM golang:1.24-bookworm AS builder\n", encoding="utf-8")
+    (wf / "ci.yml").write_text(
+        "on: [pull_request]\n"
+        "jobs:\n"
+        "  test:\n"
+        "    runs-on: ubuntu-latest\n"
+        "    steps:\n"
+        "      - uses: actions/setup-go@v5\n"
+        "        with:\n"
+        "          go-version: '1.24'\n",
+        encoding="utf-8",
+    )
+    cfg, _ = load_effective_config(None, "demo")
+    bad = evaluate_workflow_standards(tmp_path, cfg)
+    bad_f = next(f for f in bad if f.category == "workflow:go-toolchain")
+    assert bad_f.status == "FAIL"
+    assert "Dockerfile" in bad_f.detail
+    assert "ci.yml" in bad_f.detail
+
+    (tmp_path / "Dockerfile").write_text("FROM golang:1.25-bookworm AS builder\n", encoding="utf-8")
+    (wf / "ci.yml").write_text(
+        "on: [pull_request]\n"
+        "jobs:\n"
+        "  test:\n"
+        "    runs-on: ubuntu-latest\n"
+        "    steps:\n"
+        "      - uses: actions/setup-go@v5\n"
+        "        with:\n"
+        "          go-version-file: go.work\n",
+        encoding="utf-8",
+    )
+    good = evaluate_workflow_standards(tmp_path, cfg)
+    assert any(f.category == "workflow:go-toolchain" and f.status == "OK" for f in good)
+
+
+def test_release_needs_guard_and_artifact_filter(tmp_path: Path) -> None:
+    wf = tmp_path / ".github" / "workflows"
+    wf.mkdir(parents=True)
+    (wf / "release.yml").write_text(
+        "on:\n"
+        "  push:\n"
+        "    branches: [main]\n"
+        "  release:\n"
+        "    types: [published]\n"
+        "jobs:\n"
+        "  release-please:\n"
+        "    if: github.event_name == 'push'\n"
+        "    runs-on: ubuntu-latest\n"
+        "    steps: []\n"
+        "  build-binaries:\n"
+        "    needs: [release-please]\n"
+        "    runs-on: ubuntu-latest\n"
+        "    steps: []\n"
+        "  docker:\n"
+        "    needs: [release-please]\n"
+        "    if: ${{ !cancelled() }}\n"
+        "    runs-on: ubuntu-latest\n"
+        "    steps:\n"
+        "      - uses: docker/build-push-action@v6\n"
+        "        with:\n"
+        "          push: true\n"
+        "  upload:\n"
+        "    needs: [release-please, build-binaries]\n"
+        "    if: ${{ !cancelled() }}\n"
+        "    runs-on: ubuntu-latest\n"
+        "    steps:\n"
+        "      - uses: actions/download-artifact@v4\n"
+        "        with:\n"
+        "          path: artifacts\n",
+        encoding="utf-8",
+    )
+    cfg, _ = load_effective_config(None, "demo")
+    bad = evaluate_workflow_standards(tmp_path, cfg)
+    assert any(f.category == "workflow:release-needs-guard" and f.status == "FAIL" for f in bad)
+    assert any(f.category == "workflow:artifact-filter" and f.status == "FAIL" for f in bad)
+
+    (wf / "release.yml").write_text(
+        "on:\n"
+        "  push:\n"
+        "    branches: [main]\n"
+        "  release:\n"
+        "    types: [published]\n"
+        "jobs:\n"
+        "  release-please:\n"
+        "    if: github.event_name == 'push'\n"
+        "    runs-on: ubuntu-latest\n"
+        "    steps: []\n"
+        "  build-binaries:\n"
+        "    needs: [release-please]\n"
+        "    if: ${{ !cancelled() }}\n"
+        "    runs-on: ubuntu-latest\n"
+        "    steps: []\n"
+        "  docker:\n"
+        "    needs: [release-please]\n"
+        "    if: ${{ !cancelled() }}\n"
+        "    runs-on: ubuntu-latest\n"
+        "    steps:\n"
+        "      - uses: docker/build-push-action@v6\n"
+        "        with:\n"
+        "          push: true\n"
+        "  upload:\n"
+        "    needs: [release-please, build-binaries]\n"
+        "    if: ${{ !cancelled() }}\n"
+        "    runs-on: ubuntu-latest\n"
+        "    steps:\n"
+        "      - uses: actions/download-artifact@v4\n"
+        "        with:\n"
+        "          pattern: binaries-*\n"
+        "          path: artifacts\n",
+        encoding="utf-8",
+    )
+    good = evaluate_workflow_standards(tmp_path, cfg)
+    assert any(f.category == "workflow:release-needs-guard" and f.status == "OK" for f in good)
+    assert any(f.category == "workflow:artifact-filter" and f.status == "OK" for f in good)
+
+
+def test_ghcr_ownership_check(tmp_path: Path) -> None:
+    wf = tmp_path / ".github" / "workflows"
+    wf.mkdir(parents=True)
+    (wf / "docker-publish.yml").write_text(
+        "on: [pull_request]\n"
+        "jobs:\n"
+        "  build:\n"
+        "    runs-on: ubuntu-latest\n"
+        "    steps:\n"
+        "      - uses: docker/metadata-action@v5\n"
+        "        with:\n"
+        "          images: |\n"
+        "            ghcr.io/${{ github.repository_owner }}/demo\n"
+        "            ghcr.io/${{ github.repository_owner }}/legacy-other-repo\n",
+        encoding="utf-8",
+    )
+    cfg, _ = load_effective_config(None, "demo")
+    cfg["workflow_standards"]["require_ghcr_ownership"] = True
+    bad = evaluate_workflow_standards(tmp_path, cfg)
+    bad_f = next(f for f in bad if f.category == "workflow:ghcr-ownership")
+    assert bad_f.status == "FAIL"
+    assert "legacy-other-repo" in bad_f.detail
+
+    cfg["workflow_standards"]["docker_allowed_image_names"] = ["legacy-other-repo"]
+    good = evaluate_workflow_standards(tmp_path, cfg)
+    assert any(f.category == "workflow:ghcr-ownership" and f.status == "OK" for f in good)
