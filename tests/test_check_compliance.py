@@ -420,6 +420,32 @@ def test_compliance_schedule_opt_in_check(tmp_path: Path) -> None:
     assert any(f.category == "workflow:compliance" and f.status == "OK" for f in good)
 
 
+def test_forbid_redundant_compliance_push_when_release_gate_present(tmp_path: Path) -> None:
+    wf = tmp_path / ".github" / "workflows"
+    wf.mkdir(parents=True)
+    (wf / "on-public.yml").write_text("on:\n  public:\njobs: {}\n", encoding="utf-8")
+    (wf / "release.yml").write_text(
+        "on:\n  push:\n    branches: [main]\njobs:\n  compliance-gate:\n    uses: bicole/repo-compliance/.github/workflows/compliance-check.yml@main\n",
+        encoding="utf-8",
+    )
+    (wf / "compliance.yml").write_text(
+        "on:\n  pull_request:\n    branches: [main]\n  push:\n    branches: [main]\njobs: {}\n",
+        encoding="utf-8",
+    )
+    cfg, _ = load_effective_config(None, "demo")
+    cfg["workflow_standards"]["forbid_redundant_compliance_push"] = True
+
+    bad = evaluate_workflow_standards(tmp_path, cfg)
+    assert any(f.category == "workflow:compliance" and f.status == "FAIL" and "push" in f.detail for f in bad)
+
+    (wf / "compliance.yml").write_text(
+        "on:\n  pull_request:\n    branches: [main]\n  schedule:\n    - cron: '0 9 * * 1'\njobs: {}\n",
+        encoding="utf-8",
+    )
+    good = evaluate_workflow_standards(tmp_path, cfg)
+    assert any(f.category == "workflow:compliance" and f.status == "OK" for f in good)
+
+
 def test_github_client_retries_transient_http_errors(monkeypatch) -> None:
     import io
     import urllib.error
