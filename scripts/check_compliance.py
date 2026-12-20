@@ -4,6 +4,7 @@ import argparse
 import copy
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -37,6 +38,8 @@ BASELINE_CONFIG: dict[str, Any] = {
         "release_pr_reviewer": "bicole",
         "require_auto_merge_release": True,
         "require_weekly_base_rebuild": False,
+        "require_ghcr_ownership": False,
+        "docker_allowed_image_names": [],
         "release_batching": {
             "mode": "immediate",
             "schedule_cron": "0 8 * * 1",
@@ -574,6 +577,198 @@ def evaluate_workflow_standards(repo_root: Path, cfg: dict[str, Any]) -> list[Ch
                         "workflow:pre-commit-hooks",
                         "OK",
                         ".githooks/pre-commit actionlint hook and AGENTS.md setup note present",
+                    )
+                )
+
+    # Rec 2: Go toolchain parity (go.work / go.mod vs Dockerfiles & setup-go)
+    go_req_file = (repo_root / "go.work") if (repo_root / "go.work").exists() else (repo_root / "go.mod")
+    if go_req_file.exists():
+        go_text = go_req_file.read_text(encoding="utf-8", errors="ignore")
+        m_req = re.search(r"^go\s+(\d+)\.(\d+)", go_text, re.MULTILINE)
+        if m_req:
+            req_ver = (int(m_req.group(1)), int(m_req.group(2)))
+            go_issues: list[str] = []
+            skip_dirs = {".git", ".venv", "venv", "node_modules", ".worktrees", "__pycache__"}
+            for df_path in sorted(repo_root.rglob("Dockerfile*")):
+                if any(part in skip_dirs for part in df_path.parts) or not df_path.is_file():
+                    continue
+                df_text = df_path.read_text(encoding="utf-8", errors="ignore")
+                for m_df in re.finditer(r"^\s*FROM\s+(?:--platform=\S+\s+)?golang:(\d+)\.(\d+)", df_text, re.MULTILINE | re.IGNORECASE):
+                    df_ver = (int(m_df.group(1)), int(m_df.group(2)))
+                    if df_ver < req_ver:
+                        rel = df_path.relative_to(repo_root).as_posix()
+                        go_issues.append(
+                            f"{rel}: FROM golang:{df_ver[0]}.{df_ver[1]} < {go_req_file.name} go {req_ver[0]}.{req_ver[1]}"
+                        )
+            if wf_dir.exists():
+                for wf_path in sorted(list(wf_dir.glob("*.yml")) + list(wf_dir.glob("*.yaml"))):
+                    wf_data = yaml.safe_load(wf_path.read_text(encoding="utf-8")) or {}
+                    if not isinstance(wf_data, dict):
+                        continue
+                    for job in (wf_data.get("jobs") or {}).values():
+                        if not isinstance(job, dict):
+                            continue
+                        for step in job.get("steps") or []:
+                            if not isinstance(step, dict):
+                                continue
+                            uses = str(step.get("uses") or "")
+                            if "actions/setup-go" not in uses:
+                                continue
+                            wb = step.get("with") if isinstance(step.get("with"), dict) else {}
+                            if wb.get("go-version-file"):
+                                continue
+                            gv = str(wb.get("go-version") or "").strip().strip("\"'")
+                            m_gv = re.match(r"^(\d+)\.(\d+)", gv)
+                            if m_gv and (int(m_gv.group(1)), int(m_gv.group(2))) < req_ver:
+                                go_issues.append(
+                                    f"{wf_path.name}: setup-go go-version '{gv}' < {go_req_file.name} go {req_ver[0]}.{req_ver[1]}"
+                                )
+            if go_issues:
+                findings.append(CheckFinding("workflow:go-toolchain", "FAIL", "; ".join(go_issues)))
+            else:
+                findings.append(
+                    CheckFinding(
+                        "workflow:go-toolchain",
+                        "OK",
+                        f"Dockerfiles and setup-go steps satisfy {go_req_file.name} go >= {req_ver[0]}.{req_ver[1]}",
+                    )
+                )
+
+    # Rec 3a: release.yml downstream jobs needing conditional release-please must guard with !cancelled() / always()
+    release_wf_path = wf_dir / "release.yml"
+    if release_wf_path.exists():
+        rel_data = yaml.safe_load(release_wf_path.read_text(encoding="utf-8")) or {}
+        if isinstance(rel_data, dict):
+            on_block = rel_data.get("on") if "on" in rel_data else rel_data.get(True)
+            triggers_non_push = False
+            if isinstance(on_block, dict):
+                triggers_non_push = bool("release" in on_block or "workflow_dispatch" in on_block)
+            elif isinstance(on_block, list):
+                triggers_non_push = any(t in ("release", "workflow_dispatch") for t in on_block)
+            rel_jobs = rel_data.get("jobs") if isinstance(rel_data.get("jobs"), dict) else {}
+            rp_job = rel_jobs.get("release-please") if isinstance(rel_jobs, dict) else None
+            if triggers_non_push and isinstance(rp_job, dict) and rp_job.get("if"):
+                needs_issues: list[str] = []
+                for jname, jdef in rel_jobs.items():
+                    if jname == "release-please" or not isinstance(jdef, dict):
+                        continue
+                    needs_val = jdef.get("needs")
+                    needs_list = [needs_val] if isinstance(needs_val, str) else (list(needs_val) if isinstance(needs_val, list) else [])
+                    if "release-please" not in needs_list:
+                        continue
+                    jif = str(jdef.get("if") or "")
+                    # Skip jobs intentionally only running when release-please created a release (not on release/dispatch events)
+                    if "release_created" in jif and "github.event_name" not in jif and "is_repo_release" not in jif:
+                        continue
+                    if "!cancelled()" not in jif and "always()" not in jif:
+                        needs_issues.append(
+                            f"release.yml job '{jname}' needs conditional 'release-please' without !cancelled() or always() guard"
+                        )
+                if needs_issues:
+                    findings.append(CheckFinding("workflow:release-needs-guard", "FAIL", "; ".join(needs_issues)))
+                else:
+                    findings.append(
+                        CheckFinding(
+                            "workflow:release-needs-guard",
+                            "OK",
+                            "release.yml jobs depending on conditional release-please guard against skipped-job propagation",
+                        )
+                    )
+
+    # Rec 3b: Workflows using both build-push-action and download-artifact must filter downloaded artifacts
+    if wf_dir.exists():
+        artifact_issues: list[str] = []
+        checked_artifact_wfs = False
+        for wf_path in sorted(list(wf_dir.glob("*.yml")) + list(wf_dir.glob("*.yaml"))):
+            wf_data = yaml.safe_load(wf_path.read_text(encoding="utf-8")) or {}
+            if not isinstance(wf_data, dict):
+                continue
+            wf_jobs = wf_data.get("jobs") if isinstance(wf_data.get("jobs"), dict) else {}
+            has_buildx_push = False
+            unfiltered_downloads: list[str] = []
+            for jname, jdef in wf_jobs.items():
+                if not isinstance(jdef, dict):
+                    continue
+                for step in jdef.get("steps") or []:
+                    if not isinstance(step, dict):
+                        continue
+                    uses = str(step.get("uses") or "")
+                    if "docker/build-push-action" in uses:
+                        has_buildx_push = True
+                    if "actions/download-artifact" in uses:
+                        wb = step.get("with") if isinstance(step.get("with"), dict) else {}
+                        if not any(wb.get(k) for k in ("name", "pattern", "artifact-ids")):
+                            unfiltered_downloads.append(jname)
+            if has_buildx_push and (unfiltered_downloads or any(
+                "actions/download-artifact" in str(st.get("uses") or "")
+                for jd in wf_jobs.values() if isinstance(jd, dict)
+                for st in (jd.get("steps") or []) if isinstance(st, dict)
+            )):
+                checked_artifact_wfs = True
+                for jname in unfiltered_downloads:
+                    artifact_issues.append(
+                        f"{wf_path.name} job '{jname}': download-artifact must set name/pattern/artifact-ids when workflow runs docker/build-push-action"
+                    )
+        if checked_artifact_wfs:
+            if artifact_issues:
+                findings.append(CheckFinding("workflow:artifact-filter", "FAIL", "; ".join(artifact_issues)))
+            else:
+                findings.append(
+                    CheckFinding(
+                        "workflow:artifact-filter",
+                        "OK",
+                        "download-artifact steps filter artifacts away from Buildx .dockerbuild summaries",
+                    )
+                )
+
+    # Rec 5: GHCR package ownership hygiene (flag static cross-repo aliases unless explicitly allowlisted)
+    if standards.get("require_ghcr_ownership", False) and wf_dir.exists():
+        repo_name_lower = str(cfg.get("name") or repo_root.name).strip().lower()
+        allowed_images = {repo_name_lower} | {
+            str(x).strip().lower() for x in (standards.get("docker_allowed_image_names") or []) if str(x).strip()
+        }
+        ghcr_issues: list[str] = []
+        checked_ghcr = False
+        for wf_path in sorted(list(wf_dir.glob("*.yml")) + list(wf_dir.glob("*.yaml"))):
+            wf_data = yaml.safe_load(wf_path.read_text(encoding="utf-8")) or {}
+            if not isinstance(wf_data, dict):
+                continue
+            for job in (wf_data.get("jobs") or {}).values():
+                if not isinstance(job, dict):
+                    continue
+                for step in job.get("steps") or []:
+                    if not isinstance(step, dict):
+                        continue
+                    if "docker/metadata-action" not in str(step.get("uses") or ""):
+                        continue
+                    wb = step.get("with") if isinstance(step.get("with"), dict) else {}
+                    raw_images = str(wb.get("images") or "")
+                    for line in raw_images.splitlines():
+                        entry = line.strip()
+                        if not entry or entry.startswith("#"):
+                            continue
+                        # Normalize ${{ github.repository_owner }} so static package names can be verified
+                        norm = re.sub(r"\$\{\{\s*github\.repository_owner\s*\}\}", "owner", entry, flags=re.IGNORECASE)
+                        if "${{" in norm:
+                            continue
+                        m_pkg = re.match(r"^ghcr\.io/[^/\s]+/([a-z0-9._-]+)$", norm, re.IGNORECASE)
+                        if not m_pkg:
+                            continue
+                        checked_ghcr = True
+                        pkg = m_pkg.group(1).lower()
+                        if pkg not in allowed_images:
+                            ghcr_issues.append(
+                                f"{wf_path.name}: GHCR image '{pkg}' does not match repo '{repo_name_lower}' and is not in docker_allowed_image_names"
+                            )
+        if checked_ghcr:
+            if ghcr_issues:
+                findings.append(CheckFinding("workflow:ghcr-ownership", "FAIL", "; ".join(ghcr_issues)))
+            else:
+                findings.append(
+                    CheckFinding(
+                        "workflow:ghcr-ownership",
+                        "OK",
+                        "All static GHCR image names match repository name or docker_allowed_image_names",
                     )
                 )
 
