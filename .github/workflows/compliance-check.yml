@@ -37,6 +37,7 @@ jobs:
         env:
           GH_CONFIG_TOKEN: ${{ secrets.GH_CONFIG_TOKEN }}
           CONFIG_REPO: ${{ secrets.GH_CONFIG_REPO || vars.COMPLIANCE_CONFIG_REPO }}
+          GH_ACTOR: ${{ github.actor }}
         run: |
           if [[ -n "$GH_CONFIG_TOKEN" && -n "$CONFIG_REPO" ]]; then
             CLONED=0
@@ -53,6 +54,8 @@ jobs:
             if [[ "$CLONED" -ne 1 ]]; then
               echo "::warning::Could not clone central config repo after 3 attempts; falling back to baseline compliance."
             fi
+          elif [[ "$GH_ACTOR" == "dependabot[bot]" ]]; then
+            echo "::notice::Dependabot PR running in zero-secret baseline compliance mode (GH_CONFIG_TOKEN intentionally omitted)."
           fi
 
       - name: Set up Python
