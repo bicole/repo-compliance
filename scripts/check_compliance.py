@@ -30,7 +30,7 @@ BASELINE_CONFIG: dict[str, Any] = {
         "require_on_public_workflow": True,
         "require_compliance_workflow": True,
         "require_compliance_schedule": False,
-        "forbid_redundant_compliance_push": False,
+        "forbid_redundant_compliance_push": True,
         "require_release_compliance_gate": True,
         "require_release_please_config_standards": True,
         "require_release_please_rebase": True,
@@ -40,13 +40,15 @@ BASELINE_CONFIG: dict[str, Any] = {
         "require_weekly_base_rebuild": False,
         "require_ghcr_ownership": False,
         "docker_allowed_image_names": [],
+        "default_new_rule_mode": "warn",
+        "rule_modes": {},
         "release_batching": {
             "mode": "immediate",
             "schedule_cron": "0 8 * * 1",
         },
     },
     "engineering_standards": {
-        "require_pre_commit_hooks": False,
+        "require_pre_commit_hooks": True,
     },
 }
 
@@ -141,8 +143,45 @@ class GitHubClient:
 @dataclass
 class CheckFinding:
     category: str
-    status: str  # OK, DRIFT, PENDING_PUBLIC, FAIL
+    status: str  # OK, WARN, DRIFT, PENDING_PUBLIC, SKIPPED, FAIL
     detail: str
+
+
+def apply_rule_modes(
+    findings: list[CheckFinding],
+    cfg: dict[str, Any],
+    *,
+    strict_warnings: bool = False,
+    force_enforce_rules: set[str] | None = None,
+) -> list[CheckFinding]:
+    """Apply per-rule rollout modes ('warn' | 'enforce' | 'off') from workflow_standards.rule_modes.
+
+    Rules in 'warn' mode remain non-blocking (status=WARN, exit 0) on both public and
+    private repositories until explicitly promoted to 'enforce' via PR in github-config.
+    """
+    standards = cfg.get("workflow_standards") or {}
+    rule_modes_raw = standards.get("rule_modes") if isinstance(standards, dict) else {}
+    rule_modes = {str(k).strip(): str(v).strip().lower() for k, v in (rule_modes_raw or {}).items()}
+    forced = {r.strip() for r in (force_enforce_rules or set()) if r.strip()}
+
+    adjusted: list[CheckFinding] = []
+    for f in findings:
+        mode = "enforce" if f.category in forced else rule_modes.get(f.category, "enforce")
+        if f.status in {"FAIL", "DRIFT"}:
+            if mode == "off":
+                adjusted.append(CheckFinding(f.category, "SKIPPED", f"Disabled via rule_modes ({f.detail})"))
+                continue
+            if mode == "warn" and not strict_warnings:
+                adjusted.append(
+                    CheckFinding(
+                        f.category,
+                        "WARN",
+                        f"{f.detail} (warn mode — non-blocking for 1 release until promoted to enforce)",
+                    )
+                )
+                continue
+        adjusted.append(f)
+    return adjusted
 
 
 @dataclass
@@ -772,7 +811,7 @@ def evaluate_workflow_standards(repo_root: Path, cfg: dict[str, Any]) -> list[Ch
                     )
                 )
 
-    return findings
+    return apply_rule_modes(findings, cfg)
 
 
 def evaluate_repo(
@@ -782,6 +821,8 @@ def evaluate_repo(
     *,
     has_central_config: bool,
     repo_root: Path | None = None,
+    strict_warnings: bool = False,
+    force_enforce_rules: set[str] | None = None,
 ) -> ComplianceReport:
     repo = cfg["name"]
     source_label = "central-config" if has_central_config else "baseline"
@@ -864,7 +905,23 @@ def evaluate_repo(
                         )
 
     if repo_root is not None:
-        rep.findings.extend(evaluate_workflow_standards(repo_root, cfg))
+        raw_wf_findings = evaluate_workflow_standards(repo_root, cfg)
+        if strict_warnings or force_enforce_rules:
+            # Re-evaluate raw mode overrides cleanly when promoting/auditing
+            override_cfg = copy.deepcopy(cfg)
+            rm = dict((override_cfg.get("workflow_standards") or {}).get("rule_modes") or {})
+            for r in (force_enforce_rules or set()):
+                rm[r] = "enforce"
+            if strict_warnings:
+                for k, v in list(rm.items()):
+                    if str(v).lower() == "warn":
+                        rm[k] = "enforce"
+            override_cfg.setdefault("workflow_standards", {})["rule_modes"] = rm
+            raw_wf_findings = evaluate_workflow_standards(repo_root, override_cfg)
+        rep.findings.extend(raw_wf_findings)
+    rep.findings = apply_rule_modes(
+        rep.findings, cfg, strict_warnings=strict_warnings, force_enforce_rules=force_enforce_rules
+    )
     return rep
 
 
@@ -888,15 +945,33 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--config-dir", type=Path, default=None)
     parser.add_argument("--repo-root", type=Path, default=None)
     parser.add_argument("--summary-file", type=Path, default=None)
+    parser.add_argument("--strict-warnings", action="store_true", help="Treat WARN-mode rules as FAIL")
+    parser.add_argument(
+        "--force-enforce-rule",
+        action="append",
+        default=[],
+        help="Force specific rule category to 'enforce' mode during readiness audits (repeatable)",
+    )
     args = parser.parse_args(argv)
 
     cfg, has_central = load_effective_config(args.config_dir, args.repo)
-    rep = evaluate_repo(GitHubClient(), args.owner, cfg, has_central_config=has_central, repo_root=args.repo_root)
+    rep = evaluate_repo(
+        GitHubClient(),
+        args.owner,
+        cfg,
+        has_central_config=has_central,
+        repo_root=args.repo_root,
+        strict_warnings=bool(args.strict_warnings),
+        force_enforce_rules=set(args.force_enforce_rule or []),
+    )
     md = render_markdown_summary(rep)
     if args.summary_file:
         with args.summary_file.open("a", encoding="utf-8") as fh:
             fh.write(md)
     print(md)
+    for f in rep.findings:
+        if f.status == "WARN":
+            print(f"::warning title=Repo Compliance (warn)::{f.category}: {f.detail}")
     return 1 if rep.has_failures else 0
 
 

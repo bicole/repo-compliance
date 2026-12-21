@@ -104,6 +104,10 @@ def test_workflow_standards_check(tmp_path: Path) -> None:
         "on: [push]\njobs:\n  compliance-gate:\n    uses: bicole/repo-compliance/.github/workflows/compliance-check.yml@main\n",
         encoding="utf-8",
     )
+    hooks = tmp_path / ".githooks"
+    hooks.mkdir()
+    (hooks / "pre-commit").write_text("#!/usr/bin/env bash\nactionlint \"$@\"\n", encoding="utf-8")
+    (tmp_path / "AGENTS.md").write_text("Run `git config core.hooksPath .githooks`.\n", encoding="utf-8")
     cfg, _ = load_effective_config(None, "demo")
     findings = evaluate_workflow_standards(tmp_path, cfg)
     assert all(f.status == "OK" for f in findings)
@@ -677,3 +681,40 @@ def test_ghcr_ownership_check(tmp_path: Path) -> None:
     cfg["workflow_standards"]["docker_allowed_image_names"] = ["legacy-other-repo"]
     good = evaluate_workflow_standards(tmp_path, cfg)
     assert any(f.category == "workflow:ghcr-ownership" and f.status == "OK" for f in good)
+
+
+def test_rule_modes_warn_non_blocking_on_public_and_private(tmp_path: Path) -> None:
+    from scripts.check_compliance import CheckFinding, ComplianceReport, apply_rule_modes
+
+    wf = tmp_path / ".github" / "workflows"
+    wf.mkdir(parents=True)
+    (tmp_path / "go.work").write_text("go 1.25.0\n", encoding="utf-8")
+    (tmp_path / "Dockerfile").write_text("FROM golang:1.24-bookworm AS builder\n", encoding="utf-8")
+    cfg, _ = load_effective_config(None, "demo")
+    cfg["workflow_standards"]["rule_modes"] = {"workflow:go-toolchain": "warn"}
+
+    findings = evaluate_workflow_standards(tmp_path, cfg)
+    go_f = next(f for f in findings if f.category == "workflow:go-toolchain")
+    assert go_f.status == "WARN"
+    assert "non-blocking" in go_f.detail
+
+    # Public repo with only WARN findings must NOT hard-block
+    pub_rep = ComplianceReport(repo="demo", private=False, config_source="central-config", findings=[go_f])
+    assert pub_rep.has_failures is False
+
+    # Force-enforcing the rule for fleet promotion readiness turns WARN back to FAIL
+    raw = [CheckFinding("workflow:go-toolchain", "FAIL", "mismatch")]
+    enforced = apply_rule_modes(raw, cfg, force_enforce_rules={"workflow:go-toolchain"})
+    assert enforced[0].status == "FAIL"
+
+    strict = apply_rule_modes(raw, cfg, strict_warnings=True)
+    assert strict[0].status == "FAIL"
+
+
+def test_baseline_config_dependabot_parity() -> None:
+    cfg, has_central = load_effective_config(None, "demo")
+    assert has_central is False
+    assert cfg["workflow_standards"]["forbid_redundant_compliance_push"] is True
+    assert cfg["engineering_standards"]["require_pre_commit_hooks"] is True
+    assert cfg["workflow_standards"]["require_ghcr_ownership"] is False
+    assert cfg["workflow_standards"]["default_new_rule_mode"] == "warn"
